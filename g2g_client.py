@@ -18,6 +18,7 @@ class G2GOffer:
     min_qty: int
     delivery_speed: str
     url: str
+    image_url: Optional[str] = None
 
 
 async def search_arc_raiders_items(
@@ -68,6 +69,8 @@ async def search_arc_raiders_items(
         offer_id = item.get("offer_id", "")
         if not offer_id:
             continue
+        desc_imgs = item.get("description_images") or []
+        image_url = desc_imgs[0] if desc_imgs else None
         offers.append(
             G2GOffer(
                 offer_id=offer_id,
@@ -79,6 +82,7 @@ async def search_arc_raiders_items(
                 min_qty=int(item.get("min_qty") or 1),
                 delivery_speed=str(item.get("delivery_speed") or "manual"),
                 url=f"https://www.g2g.com/offer/{offer_id}",
+                image_url=image_url,
             )
         )
     return offers
