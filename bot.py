@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+from arc_raiders_items import suggest_items
 from g2g_client import G2GOffer, search_arc_raiders_items
 
 load_dotenv()
@@ -25,6 +27,7 @@ DEFAULT_WATCHLIST = [
 
 
 ASSETS_DIR = Path("assets")
+ICONS_DIR = ASSETS_DIR / "icons"
 WEAPON_IMAGES = {
     "bobcat": ASSETS_DIR / "bobcat.jpg",
     "tempest": ASSETS_DIR / "tempest.jpg",
@@ -32,16 +35,83 @@ WEAPON_IMAGES = {
     "renegade": ASSETS_DIR / "renegade.jpg",
 }
 
+CURRENCIES = ["USD", "VND", "EUR", "GBP"]
+
+FEATURED_WEAPONS: dict[str, dict[str, object]] = {
+    "bobcat": {
+        "label": "Bobcat",
+        "base_query": "Bobcat IV",
+        "full_queries": [
+            "Bobcat IV full attachment",
+            "Bobcat full attachment",
+            "Bobcat IV full kitted",
+            "Bobcat full",
+        ],
+    },
+    "tempest": {
+        "label": "Tempest",
+        "base_query": "Tempest IV",
+        "full_queries": [
+            "Tempest IV full attachment",
+            "Tempest full attachment",
+            "Tempest IV full kitted",
+            "Tempest full",
+        ],
+    },
+    "vulcano": {
+        "label": "Vulcano",
+        "base_query": "Vulcano IV",
+        "full_queries": [
+            "Vulcano IV full attachment",
+            "Vulcano full attachment",
+            "Vulcano IV full kitted",
+            "Vulcano full",
+        ],
+    },
+    "renegade": {
+        "label": "Renegade",
+        "base_query": "Renegade IV",
+        "full_queries": [
+            "Renegade IV full attachment",
+            "Renegade full attachment",
+            "Renegade IV full kitted",
+            "Renegade full",
+        ],
+    },
+}
+
+VIEW_MODES: dict[str, str] = {
+    "overview": "Tổng quan",
+    "cheapest": "Rẻ nhất",
+    "full_kit": "Full Kit",
+    "recommended": "Đề xuất",
+}
+
+
+def iter_icon_files() -> dict[str, Path]:
+    icons: dict[str, Path] = {}
+    if ICONS_DIR.exists():
+        for path in sorted(ICONS_DIR.glob("*.png")):
+            icons[path.stem.lower()] = path
+    for name, path in WEAPON_IMAGES.items():
+        if name not in icons and path.exists():
+            icons[name] = path
+    return icons
+
 
 def get_weapon_emoji(guild: Optional[discord.Guild], text: str) -> str:
-    if not guild:
-        return ""
     lowered = text.lower()
-    for name in WEAPON_IMAGES:
+    # Ưu tiên Application Emoji (tự động đồng bộ, dùng được ở mọi server)
+    for name, emoji_str in bot.weapon_emojis.items():
         if name in lowered:
-            emoji = discord.utils.get(guild.emojis, name=name)
-            if emoji:
-                return f" {emoji}"
+            return f"{emoji_str} "
+    # Fallback về custom emoji trong server nếu có
+    if guild:
+        for name in iter_icon_files():
+            if name in lowered:
+                emoji = discord.utils.get(guild.emojis, name=name)
+                if emoji:
+                    return f"{emoji} "
     return ""
 
 
@@ -56,7 +126,13 @@ def get_local_weapon_image(query: str) -> Optional[Path]:
 def load_watch_config() -> dict:
     if WATCHLIST_FILE.exists():
         try:
-            return json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
+            data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
+            data.setdefault("view_weapon", "all")
+            data.setdefault("view_mode", "overview")
+            data.setdefault("currency", "USD")
+            data.setdefault("interval_minutes", 5)
+            data.setdefault("items", list(DEFAULT_WATCHLIST))
+            return data
         except Exception:
             pass
     return {
@@ -64,6 +140,8 @@ def load_watch_config() -> dict:
         "message_id": None,
         "interval_minutes": 5,
         "currency": "USD",
+        "view_weapon": "all",
+        "view_mode": "overview",
         "items": list(DEFAULT_WATCHLIST),
     }
 
@@ -80,9 +158,43 @@ class G2GBot(commands.Bot):
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
         self.http_session: Optional[aiohttp.ClientSession] = None
+        self.weapon_emojis: dict[str, str] = {}
+
+    async def sync_weapon_emojis(self) -> None:
+        icon_files = iter_icon_files()
+        if not icon_files:
+            return
+        try:
+            existing = await self.fetch_application_emojis()
+        except Exception as exc:
+            print(f"[Emoji] Không thể tải application emojis: {exc}")
+            return
+
+        by_name = {emoji.name.lower(): emoji for emoji in existing}
+        for name, path in icon_files.items():
+            emoji = by_name.get(name)
+            if emoji is None:
+                try:
+                    emoji = await self.create_application_emoji(
+                        name=name,
+                        image=path.read_bytes(),
+                    )
+                    print(f"[Emoji] Đã upload icon '{name}' từ {path}")
+                except Exception as exc:
+                    print(f"[Emoji] Lỗi upload icon '{name}': {exc}")
+                    continue
+            self.weapon_emojis[name] = str(emoji)
+
+        if self.weapon_emojis:
+            print(
+                f"[Emoji] Sẵn sàng {len(self.weapon_emojis)} icon: "
+                + ", ".join(sorted(self.weapon_emojis))
+            )
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
+        await self.sync_weapon_emojis()
+        self.add_view(PriceMenuView(load_watch_config()))
         await self.tree.sync()
 
     async def close(self) -> None:
@@ -179,47 +291,340 @@ async def on_ready() -> None:
         auto_update_prices.start()
 
 
-async def build_watchlist_embed(config: dict, guild: Optional[discord.Guild] = None) -> discord.Embed:
-    currency = config.get("currency", "USD")
-    items = config.get("items", [])
-    embed = discord.Embed(
-        title="Bảng Giá ARC Raiders (G2G) — Tự động cập nhật",
-        description=f"Cập nhật mỗi **{config.get('interval_minutes', 5)} phút** | Tiền tệ: **{currency}**",
-        color=discord.Color.green(),
-        timestamp=discord.utils.utcnow(),
+def parse_partial_emoji(emoji_str: str) -> Optional[discord.PartialEmoji]:
+    cleaned = emoji_str.strip()
+    if not cleaned:
+        return None
+    try:
+        return discord.PartialEmoji.from_str(cleaned)
+    except Exception:
+        return None
+
+
+def get_weapon_partial_emoji(
+    guild: Optional[discord.Guild],
+    weapon_key: str,
+) -> Optional[discord.PartialEmoji]:
+    raw = get_weapon_emoji(guild, weapon_key).strip()
+    return parse_partial_emoji(raw) if raw else None
+
+
+def format_offer_compact(label: str, offer: Optional[G2GOffer], fallback_note: str = "Chưa có offer") -> str:
+    if not offer:
+        return f"**{label}:** _{fallback_note}_"
+    return (
+        f"**{label}:** **{offer.display_price} {offer.currency}** "
+        f"(Kho: `{offer.available_qty}`, Min: `{offer.min_qty}`) • [Xem]({offer.url})"
     )
 
-    first_image_url = None
-    for query in items:
-        try:
-            offers = await search_arc_raiders_items(
-                query=query,
-                currency=currency,
-                sort="lowest_price",
-                page_size=1,
-                session=bot.http_session,
+
+async def fetch_full_kit_offers(
+    weapon_key: str,
+    currency: str,
+    page_size: int = 5,
+) -> tuple[list[G2GOffer], str]:
+    info = FEATURED_WEAPONS[weapon_key]
+    queries: list[str] = list(info["full_queries"])  # type: ignore[arg-type]
+    last_query = queries[0]
+    for query in queries:
+        last_query = query
+        offers = await search_arc_raiders_items(
+            query=query,
+            currency=currency,
+            sort="lowest_price",
+            page_size=page_size,
+            session=bot.http_session,
+        )
+        if offers:
+            return offers, query
+    return [], last_query
+
+
+async def fetch_weapon_mode(
+    weapon_key: str,
+    mode: str,
+    currency: str,
+    limit: int = 5,
+) -> tuple[list[G2GOffer], str]:
+    info = FEATURED_WEAPONS[weapon_key]
+    base_query: str = info["base_query"]  # type: ignore[assignment]
+    if mode == "full_kit":
+        return await fetch_full_kit_offers(weapon_key, currency, page_size=limit)
+    sort = "recommended" if mode == "recommended" else "lowest_price"
+    offers = await search_arc_raiders_items(
+        query=base_query,
+        currency=currency,
+        sort=sort,
+        page_size=limit,
+        session=bot.http_session,
+    )
+    return offers, base_query
+
+
+class WeaponSelect(discord.ui.Select):
+    def __init__(self, selected_weapon: str, guild: Optional[discord.Guild] = None) -> None:
+        options = [
+            discord.SelectOption(
+                label="Tất cả (4 súng)",
+                value="all",
+                description="Xem bảng giá gộp Bobcat, Tempest, Vulcano, Renegade",
+                emoji="📋",
+                default=(selected_weapon == "all"),
             )
-            if offers:
-                top = offers[0]
-                if not first_image_url and top.image_url:
-                    first_image_url = top.image_url
-                value = (
-                    f"Rẻ nhất: **{top.display_price} {top.currency}** | "
-                    f"Kho: `{top.available_qty}` (Min: `{top.min_qty}`)\n"
-                    f"[{top.title[:80]}]({top.url})"
+        ]
+        for key, info in FEATURED_WEAPONS.items():
+            label: str = info["label"]  # type: ignore[assignment]
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    value=key,
+                    description=f"Xem chi tiết giá {label} (Rẻ nhất / Full Kit / Đề xuất)",
+                    emoji=get_weapon_partial_emoji(guild, key),
+                    default=(selected_weapon == key),
+                )
+            )
+        super().__init__(
+            placeholder="Chọn loại súng muốn xem...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id="price_menu:weapon",
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await update_dashboard_from_interaction(interaction, new_weapon=self.values[0])
+
+
+class ModeButton(discord.ui.Button):
+    def __init__(self, mode_key: str, label: str, active: bool) -> None:
+        super().__init__(
+            label=label,
+            style=discord.ButtonStyle.primary if active else discord.ButtonStyle.secondary,
+            custom_id=f"price_menu:mode:{mode_key}",
+            row=1,
+        )
+        self.mode_key = mode_key
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await update_dashboard_from_interaction(interaction, new_mode=self.mode_key)
+
+
+class RefreshButton(discord.ui.Button):
+    def __init__(self) -> None:
+        super().__init__(
+            label="Làm mới",
+            emoji="🔄",
+            style=discord.ButtonStyle.success,
+            custom_id="price_menu:refresh",
+            row=2,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await update_dashboard_from_interaction(interaction)
+
+
+class CurrencyButton(discord.ui.Button):
+    def __init__(self, currency: str) -> None:
+        super().__init__(
+            label=f"Tiền tệ: {currency.upper()}",
+            emoji="💱",
+            style=discord.ButtonStyle.secondary,
+            custom_id="price_menu:currency",
+            row=2,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        config = load_watch_config()
+        current = config.get("currency", "USD").upper()
+        next_idx = (CURRENCIES.index(current) + 1) % len(CURRENCIES) if current in CURRENCIES else 0
+        await update_dashboard_from_interaction(interaction, new_currency=CURRENCIES[next_idx])
+
+
+class PriceMenuView(discord.ui.View):
+    def __init__(self, config: dict, guild: Optional[discord.Guild] = None) -> None:
+        super().__init__(timeout=None)
+        selected_weapon = config.get("view_weapon", "all")
+        if selected_weapon != "all" and selected_weapon not in FEATURED_WEAPONS:
+            selected_weapon = "all"
+        selected_mode = config.get("view_mode", "overview")
+        if selected_mode not in VIEW_MODES:
+            selected_mode = "overview"
+        currency = config.get("currency", "USD").upper()
+
+        self.add_item(WeaponSelect(selected_weapon, guild))
+        for mode_key, label in VIEW_MODES.items():
+            self.add_item(ModeButton(mode_key, label, active=(mode_key == selected_mode)))
+        self.add_item(RefreshButton())
+        self.add_item(CurrencyButton(currency))
+
+
+async def build_dashboard_payload(
+    config: dict,
+    guild: Optional[discord.Guild] = None,
+) -> tuple[discord.Embed, PriceMenuView, list[discord.File]]:
+    currency = config.get("currency", "USD").upper()
+    interval = config.get("interval_minutes", 5)
+    weapon_key = config.get("view_weapon", "all")
+    if weapon_key != "all" and weapon_key not in FEATURED_WEAPONS:
+        weapon_key = "all"
+    mode = config.get("view_mode", "overview")
+    if mode not in VIEW_MODES:
+        mode = "overview"
+    mode_label = VIEW_MODES[mode]
+
+    view = PriceMenuView(config, guild)
+    files: list[discord.File] = []
+
+    if weapon_key == "all":
+        embed = discord.Embed(
+            title=f"Bảng Giá ARC Raiders (G2G) — {mode_label}",
+            description=(
+                f"Tự động cập nhật mỗi **{interval} phút** | Tiền tệ: **{currency}**\n"
+                "Dùng menu và nút bên dưới để chọn súng hoặc kiểu giá muốn xem."
+            ),
+            color=discord.Color.green(),
+            timestamp=discord.utils.utcnow(),
+        )
+
+        async def load_one(key: str) -> tuple[str, list[G2GOffer], list[G2GOffer], Optional[str]]:
+            try:
+                if mode == "overview":
+                    (base_offers, _), (full_offers, _) = await asyncio.gather(
+                        fetch_weapon_mode(key, "cheapest", currency, limit=1),
+                        fetch_weapon_mode(key, "full_kit", currency, limit=1),
+                    )
+                    return key, base_offers, full_offers, None
+                offers, _ = await fetch_weapon_mode(key, mode, currency, limit=1)
+                return key, offers, [], None
+            except Exception as exc:
+                return key, [], [], str(exc)
+
+        results = await asyncio.gather(*(load_one(k) for k in FEATURED_WEAPONS))
+        for key, primary_offers, full_offers, err in results:
+            label: str = FEATURED_WEAPONS[key]["label"]  # type: ignore[assignment]
+            emoji_prefix = get_weapon_emoji(guild, key)
+            field_name = f"{emoji_prefix}{label} IV"[:256]
+            if err:
+                value = f"Lỗi tra cứu: `{err}`"
+            elif mode == "overview":
+                base_top = primary_offers[0] if primary_offers else None
+                full_top = full_offers[0] if full_offers else None
+                value = "\n".join([
+                    format_offer_compact("Rẻ nhất", base_top),
+                    format_offer_compact("Full Kit", full_top),
+                ])
+            else:
+                top = primary_offers[0] if primary_offers else None
+                value = format_offer_compact(mode_label, top)
+            embed.add_field(name=field_name, value=value, inline=False)
+    else:
+        info = FEATURED_WEAPONS[weapon_key]
+        label = info["label"]  # type: ignore[assignment]
+        embed = discord.Embed(
+            title=f"Giá {label} (G2G) — {mode_label}",
+            description=(
+                f"Tự động cập nhật mỗi **{interval} phút** | Tiền tệ: **{currency}**\n"
+                "Chọn `Tất cả (4 súng)` trong menu để quay về bảng tổng quan."
+            ),
+            color=discord.Color.orange(),
+            timestamp=discord.utils.utcnow(),
+        )
+
+        local_img = get_local_weapon_image(weapon_key)
+        if local_img:
+            files.append(discord.File(local_img, filename=local_img.name))
+            embed.set_thumbnail(url=f"attachment://{local_img.name}")
+
+        emoji_prefix = get_weapon_emoji(guild, weapon_key)
+        try:
+            if mode == "overview":
+                (base_offers, base_q), (full_offers, full_q) = await asyncio.gather(
+                    fetch_weapon_mode(weapon_key, "cheapest", currency, limit=3),
+                    fetch_weapon_mode(weapon_key, "full_kit", currency, limit=3),
+                )
+                base_lines = [
+                    f"{i}. **{o.display_price} {o.currency}** | Kho: `{o.available_qty}` (Min: `{o.min_qty}`) — [{o.title[:50]}]({o.url})"
+                    for i, o in enumerate(base_offers, start=1)
+                ]
+                full_lines = [
+                    f"{i}. **{o.display_price} {o.currency}** | Kho: `{o.available_qty}` (Min: `{o.min_qty}`) — [{o.title[:50]}]({o.url})"
+                    for i, o in enumerate(full_offers, start=1)
+                ]
+                embed.add_field(
+                    name=f"{emoji_prefix}Rẻ nhất ({base_q})"[:256],
+                    value="\n".join(base_lines) if base_lines else "_Không tìm thấy offer nào._",
+                    inline=False,
+                )
+                embed.add_field(
+                    name=f"{emoji_prefix}Full Kit ({full_q})"[:256],
+                    value="\n".join(full_lines) if full_lines else "_Không tìm thấy offer nào._",
+                    inline=False,
                 )
             else:
-                value = "Không tìm thấy offer nào."
+                offers, used_query = await fetch_weapon_mode(weapon_key, mode, currency, limit=5)
+                if not offers:
+                    embed.add_field(
+                        name=f"{emoji_prefix}{label} — {mode_label}"[:256],
+                        value=f"Không tìm thấy offer nào cho `{used_query}`.",
+                        inline=False,
+                    )
+                else:
+                    for idx, offer in enumerate(offers, start=1):
+                        embed.add_field(
+                            name=f"{idx}. {offer.title[:240]}",
+                            value=(
+                                f"Giá: **{offer.display_price} {offer.currency}** / unit | "
+                                f"Kho: `{offer.available_qty}` (Min: `{offer.min_qty}`) | Giao: `{offer.delivery_speed}`\n"
+                                f"[Xem trên G2G]({offer.url})"
+                            ),
+                            inline=False,
+                        )
         except Exception as exc:
-            value = f"Lỗi tra cứu: `{exc}`"
+            embed.add_field(name="Lỗi tra cứu", value=f"`{exc}`", inline=False)
 
-        emoji_str = get_weapon_emoji(guild, query)
-        embed.add_field(name=f"{query}{emoji_str}", value=value, inline=False)
-
-    if first_image_url:
-        embed.set_thumbnail(url=first_image_url)
     embed.set_footer(text="Dữ liệu tự động lấy từ G2G (arc-raiders-items)")
-    return embed
+    return embed, view, files
+
+
+async def update_dashboard_from_interaction(
+    interaction: discord.Interaction,
+    new_weapon: Optional[str] = None,
+    new_mode: Optional[str] = None,
+    new_currency: Optional[str] = None,
+) -> None:
+    await interaction.response.defer()
+    config = load_watch_config()
+    if new_weapon is not None:
+        config["view_weapon"] = new_weapon
+    if new_mode is not None:
+        config["view_mode"] = new_mode
+    if new_currency is not None:
+        config["currency"] = new_currency
+    if interaction.message:
+        config["channel_id"] = interaction.channel_id
+        config["message_id"] = interaction.message.id
+    save_watch_config(config)
+
+    embed, view, files = await build_dashboard_payload(config, interaction.guild)
+    await interaction.edit_original_response(embed=embed, view=view, attachments=files)
+
+
+async def publish_dashboard(channel: discord.abc.Messageable, config: dict) -> None:
+    guild = getattr(channel, "guild", None)
+    embed, view, files = await build_dashboard_payload(config, guild)
+    message_id = config.get("message_id")
+    if message_id:
+        try:
+            msg = await channel.fetch_message(message_id)
+            await msg.edit(embed=embed, view=view, attachments=files)
+            return
+        except Exception:
+            pass
+
+    sent = await channel.send(embed=embed, view=view, files=files)
+    config["message_id"] = sent.id
+    save_watch_config(config)
 
 
 @tasks.loop(minutes=5)
@@ -236,35 +641,41 @@ async def auto_update_prices() -> None:
         except Exception:
             return
 
-    embed = await build_watchlist_embed(config, getattr(channel, "guild", None))
-    local_img = WEAPON_IMAGES["bobcat"] if WEAPON_IMAGES["bobcat"].exists() else None
-    message_id = config.get("message_id")
-    if message_id:
-        try:
-            msg = await channel.fetch_message(message_id)
-            if local_img:
-                file = discord.File(local_img, filename=local_img.name)
-                embed.set_thumbnail(url=f"attachment://{local_img.name}")
-                await msg.edit(embed=embed, attachments=[file])
-            else:
-                await msg.edit(embed=embed)
-            return
-        except Exception:
-            pass
-
-    if local_img:
-        file = discord.File(local_img, filename=local_img.name)
-        embed.set_thumbnail(url=f"attachment://{local_img.name}")
-        sent = await channel.send(embed=embed, file=file)
-    else:
-        sent = await channel.send(embed=embed)
-    config["message_id"] = sent.id
-    save_watch_config(config)
+    await publish_dashboard(channel, config)
 
 
 @auto_update_prices.before_loop
 async def before_auto_update() -> None:
     await bot.wait_until_ready()
+
+
+async def item_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    config = load_watch_config()
+    extra_items = config.get("items", [])
+    matches = suggest_items(current=current, limit=25, extra_items=extra_items)
+    return [
+        app_commands.Choice(name=label[:100], value=value[:100])
+        for value, label in matches
+    ]
+
+
+async def watchlist_item_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    config = load_watch_config()
+    items = config.get("items", [])
+    query = (current or "").strip().lower()
+    filtered = [
+        item for item in items if not query or query in item.lower()
+    ]
+    return [
+        app_commands.Choice(name=item[:100], value=item[:100])
+        for item in filtered[:25]
+    ]
 
 
 @bot.tree.command(name="price", description="Kiểm tra giá item ARC Raiders rẻ nhất trên G2G")
@@ -273,6 +684,7 @@ async def before_auto_update() -> None:
     currency="Đơn vị tiền tệ (mặc định: USD)",
     limit="Số lượng kết quả hiển thị (1-10, mặc định: 5)",
 )
+@app_commands.autocomplete(item=item_autocomplete)
 async def price_command(
     interaction: discord.Interaction,
     item: str,
@@ -289,6 +701,7 @@ async def price_command(
     currency="Đơn vị tiền tệ (mặc định: USD)",
     limit="Số lượng kết quả hiển thị (1-10, mặc định: 5)",
 )
+@app_commands.autocomplete(item=item_autocomplete)
 async def g2g_command(
     interaction: discord.Interaction,
     item: str,
@@ -299,7 +712,7 @@ async def g2g_command(
     await handle_search(interaction, item, currency, sort, limit)
 
 
-@bot.tree.command(name="watch_start", description="Bật bảng giá tự động cập nhật trong kênh này")
+@bot.tree.command(name="watch_start", description="Bật menu bảng giá tự động cập nhật trong kênh này")
 @app_commands.describe(
     interval_minutes="Chu kỳ cập nhật (phút, mặc định 5)",
     currency="Đơn vị tiền tệ (mặc định USD)",
@@ -315,7 +728,12 @@ async def watch_start(
     config["message_id"] = None
     config["interval_minutes"] = interval_minutes
     config["currency"] = currency
+    config["view_weapon"] = "all"
+    config["view_mode"] = "overview"
     save_watch_config(config)
+
+    if interaction.channel:
+        await publish_dashboard(interaction.channel, config)
 
     if auto_update_prices.is_running():
         auto_update_prices.change_interval(minutes=interval_minutes)
@@ -325,9 +743,14 @@ async def watch_start(
         auto_update_prices.start()
 
     await interaction.followup.send(
-        f"Đã bật tự động cập nhật bảng giá mỗi **{interval_minutes} phút** tại kênh này.",
+        f"Đã bật menu bảng giá tự động cập nhật mỗi **{interval_minutes} phút** tại kênh này.",
         ephemeral=True,
     )
+
+
+@bot.tree.command(name="menu", description="Gửi ngay menu chọn súng (tự động cập nhật giá) tại kênh này")
+async def menu_command(interaction: discord.Interaction) -> None:
+    await watch_start.callback(interaction, interval_minutes=load_watch_config().get("interval_minutes", 5), currency=load_watch_config().get("currency", "USD"))
 
 
 @bot.tree.command(name="watch_stop", description="Tắt bảng giá tự động cập nhật")
@@ -343,6 +766,7 @@ async def watch_stop(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(name="watch_add", description="Thêm item vào danh sách tự động cập nhật")
 @app_commands.describe(item="Tên item cần theo dõi (ví dụ: Bobcat IV full kitted)")
+@app_commands.autocomplete(item=item_autocomplete)
 async def watch_add(interaction: discord.Interaction, item: str) -> None:
     config = load_watch_config()
     items = config.get("items", [])
@@ -357,6 +781,7 @@ async def watch_add(interaction: discord.Interaction, item: str) -> None:
 
 @bot.tree.command(name="watch_remove", description="Xóa item khỏi danh sách tự động cập nhật")
 @app_commands.describe(item="Tên item cần xóa")
+@app_commands.autocomplete(item=watchlist_item_autocomplete)
 async def watch_remove(interaction: discord.Interaction, item: str) -> None:
     config = load_watch_config()
     items = config.get("items", [])
