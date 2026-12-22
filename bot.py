@@ -33,6 +33,18 @@ WEAPON_IMAGES = {
 }
 
 
+def get_weapon_emoji(guild: Optional[discord.Guild], text: str) -> str:
+    if not guild:
+        return ""
+    lowered = text.lower()
+    for name in WEAPON_IMAGES:
+        if name in lowered:
+            emoji = discord.utils.get(guild.emojis, name=name)
+            if emoji:
+                return f" {emoji}"
+    return ""
+
+
 def get_local_weapon_image(query: str) -> Optional[Path]:
     q = query.lower()
     for key, path in WEAPON_IMAGES.items():
@@ -167,7 +179,7 @@ async def on_ready() -> None:
         auto_update_prices.start()
 
 
-async def build_watchlist_embed(config: dict) -> discord.Embed:
+async def build_watchlist_embed(config: dict, guild: Optional[discord.Guild] = None) -> discord.Embed:
     currency = config.get("currency", "USD")
     items = config.get("items", [])
     embed = discord.Embed(
@@ -201,7 +213,8 @@ async def build_watchlist_embed(config: dict) -> discord.Embed:
         except Exception as exc:
             value = f"Lỗi tra cứu: `{exc}`"
 
-        embed.add_field(name=query, value=value, inline=False)
+        emoji_str = get_weapon_emoji(guild, query)
+        embed.add_field(name=f"{query}{emoji_str}", value=value, inline=False)
 
     if first_image_url:
         embed.set_thumbnail(url=first_image_url)
@@ -223,7 +236,7 @@ async def auto_update_prices() -> None:
         except Exception:
             return
 
-    embed = await build_watchlist_embed(config)
+    embed = await build_watchlist_embed(config, getattr(channel, "guild", None))
     local_img = WEAPON_IMAGES["bobcat"] if WEAPON_IMAGES["bobcat"].exists() else None
     message_id = config.get("message_id")
     if message_id:
