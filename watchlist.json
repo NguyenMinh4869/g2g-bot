@@ -5,12 +5,12 @@
   "currency": "USD",
   "items": [
     "Bobcat IV",
-    "Bobcat IV full kitted",
     "Tempest IV",
-    "Tempest full attachment",
     "Vulcano IV",
-    "Vulcano full",
     "Renegade IV",
+    "Bobcat IV full attachment",
+    "Tempest full attachment",
+    "Vulcano full attachment",
     "Renegade IV full attachment"
   ]
 }

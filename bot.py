@@ -24,6 +24,23 @@ DEFAULT_WATCHLIST = [
 ]
 
 
+ASSETS_DIR = Path("assets")
+WEAPON_IMAGES = {
+    "bobcat": ASSETS_DIR / "bobcat.jpg",
+    "tempest": ASSETS_DIR / "tempest.jpg",
+    "vulcano": ASSETS_DIR / "vulcano.jpg",
+    "renegade": ASSETS_DIR / "renegade.jpg",
+}
+
+
+def get_local_weapon_image(query: str) -> Optional[Path]:
+    q = query.lower()
+    for key, path in WEAPON_IMAGES.items():
+        if key in q and path.exists():
+            return path
+    return None
+
+
 def load_watch_config() -> dict:
     if WATCHLIST_FILE.exists():
         try:
@@ -132,7 +149,13 @@ async def handle_search(
 
     sort_label = "Giá thấp nhất" if sort == "lowest_price" else "Đề xuất"
     embed = build_offers_embed(item, offers, currency, sort_label)
-    await interaction.followup.send(embed=embed)
+    local_img = get_local_weapon_image(item)
+    if local_img:
+        file = discord.File(local_img, filename=local_img.name)
+        embed.set_thumbnail(url=f"attachment://{local_img.name}")
+        await interaction.followup.send(embed=embed, file=file)
+    else:
+        await interaction.followup.send(embed=embed)
 
 
 @bot.event
@@ -201,16 +224,27 @@ async def auto_update_prices() -> None:
             return
 
     embed = await build_watchlist_embed(config)
+    local_img = WEAPON_IMAGES["bobcat"] if WEAPON_IMAGES["bobcat"].exists() else None
     message_id = config.get("message_id")
     if message_id:
         try:
             msg = await channel.fetch_message(message_id)
-            await msg.edit(embed=embed)
+            if local_img:
+                file = discord.File(local_img, filename=local_img.name)
+                embed.set_thumbnail(url=f"attachment://{local_img.name}")
+                await msg.edit(embed=embed, attachments=[file])
+            else:
+                await msg.edit(embed=embed)
             return
         except Exception:
             pass
 
-    sent = await channel.send(embed=embed)
+    if local_img:
+        file = discord.File(local_img, filename=local_img.name)
+        embed.set_thumbnail(url=f"attachment://{local_img.name}")
+        sent = await channel.send(embed=embed, file=file)
+    else:
+        sent = await channel.send(embed=embed)
     config["message_id"] = sent.id
     save_watch_config(config)
 
