@@ -5,7 +5,7 @@ Bot Discord tra cứu giá item game **ARC Raiders** trực tiếp từ G2G (`ar
 ## Tính năng
 - `/price <item> [currency] [limit]`: Tìm các offer có giá thấp nhất cho item.
 - `/g2g <item> [sort] [currency] [limit]`: Tìm kiếm với tùy chọn sắp xếp (`lowest_price` hoặc `recommended`).
-- Hỗ trợ tiền tệ: `USD`, `VND`, `EUR`, `GBP`.
+- Hỗ trợ tiền tệ: `USD`, `VND`.
 
 ## Cài đặt & Chạy
 

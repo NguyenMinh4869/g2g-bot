@@ -35,7 +35,7 @@ WEAPON_IMAGES = {
     "renegade": ASSETS_DIR / "renegade.jpg",
 }
 
-CURRENCIES = ["USD", "VND", "EUR", "GBP"]
+CURRENCIES = ["USD", "VND"]
 
 FEATURED_WEAPONS: dict[str, dict[str, object]] = {
     "bobcat": {
@@ -130,6 +130,8 @@ def load_watch_config() -> dict:
             data.setdefault("view_weapon", "all")
             data.setdefault("view_mode", "overview")
             data.setdefault("currency", "USD")
+            if str(data.get("currency", "USD")).upper() not in CURRENCIES:
+                data["currency"] = "USD"
             data.setdefault("interval_minutes", 5)
             data.setdefault("items", list(DEFAULT_WATCHLIST))
             return data
@@ -688,7 +690,7 @@ async def watchlist_item_autocomplete(
 async def price_command(
     interaction: discord.Interaction,
     item: str,
-    currency: Literal["USD", "VND", "EUR", "GBP"] = "USD",
+    currency: Literal["USD", "VND"] = "USD",
     limit: app_commands.Range[int, 1, 10] = 5,
 ) -> None:
     await handle_search(interaction, item, currency, "lowest_price", limit)
@@ -706,7 +708,7 @@ async def g2g_command(
     interaction: discord.Interaction,
     item: str,
     sort: Literal["lowest_price", "recommended"] = "lowest_price",
-    currency: Literal["USD", "VND", "EUR", "GBP"] = "USD",
+    currency: Literal["USD", "VND"] = "USD",
     limit: app_commands.Range[int, 1, 10] = 5,
 ) -> None:
     await handle_search(interaction, item, currency, sort, limit)
@@ -720,7 +722,7 @@ async def g2g_command(
 async def watch_start(
     interaction: discord.Interaction,
     interval_minutes: app_commands.Range[int, 1, 1440] = 5,
-    currency: Literal["USD", "VND", "EUR", "GBP"] = "USD",
+    currency: Literal["USD", "VND"] = "USD",
 ) -> None:
     await interaction.response.defer(ephemeral=True)
     config = load_watch_config()
