@@ -1,5 +1,6 @@
 import asyncio
 import ast
+import io
 import json
 import operator
 import os
@@ -12,6 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
 
 from arc_raiders_items import suggest_items
 from g2g_client import G2GOffer, search_arc_raiders_items
@@ -21,6 +23,7 @@ load_dotenv()
 WATCHLIST_FILE = Path("watchlist.json")
 ORDERS_FILE = Path("orders.json")
 LEADERBOARD_FILE = Path("leaderboard.json")
+BXH_BOARD_FILE = Path("bxh_board.json")
 HISTORY_FILE = Path("order_history.json")
 DEFAULT_WATCHLIST = [
     "Bobcat IV",
@@ -193,6 +196,22 @@ def save_leaderboard(lb: dict) -> None:
     )
 
 
+def load_bxh_board() -> dict:
+    if BXH_BOARD_FILE.exists():
+        try:
+            return json.loads(BXH_BOARD_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_bxh_board(board: dict) -> None:
+    BXH_BOARD_FILE.write_text(
+        json.dumps(board, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
 def load_history() -> list:
     if HISTORY_FILE.exists():
         try:
@@ -207,6 +226,47 @@ def save_history(history: list) -> None:
         json.dumps(history, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+
+
+ARC_ASSETS_PAGES = [
+    "https://teralix42.github.io/ArcRaidersAssets/items/",
+    "https://teralix42.github.io/ArcRaidersAssets/weapons/",
+]
+ARC_ASSETS_BASE_URL = "https://teralix42.github.io/ArcRaidersAssets/"
+ITEM_IMAGE_CACHE: dict[str, str] = {}
+
+
+async def load_arc_raiders_images(session: aiohttp.ClientSession) -> None:
+    for page_url in ARC_ASSETS_PAGES:
+        try:
+            async with session.get(page_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    continue
+                html = await resp.text()
+        except Exception:
+            continue
+
+        matches = re.findall(r'<img\s+[^>]*src="([^"]+)"[^>]*alt="ARC Raiders ([^"]+)"', html, re.I)
+        for src, name in matches:
+            clean_src = src[3:] if src.startswith("../") else src.lstrip("./")
+            ITEM_IMAGE_CACHE[name.strip().lower()] = f"{ARC_ASSETS_BASE_URL}{clean_src}"
+
+
+def find_item_image_url(query: str) -> Optional[str]:
+    q = query.strip().lower()
+    if not q or not ITEM_IMAGE_CACHE:
+        return None
+    if q in ITEM_IMAGE_CACHE:
+        return ITEM_IMAGE_CACHE[q]
+    for name, url in ITEM_IMAGE_CACHE.items():
+        if q in name:
+            return url
+    for word in q.split():
+        if len(word) >= 3:
+            for name, url in ITEM_IMAGE_CACHE.items():
+                if word in name:
+                    return url
+    return None
 
 
 class G2GBot(commands.Bot):
@@ -249,6 +309,7 @@ class G2GBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
+        await load_arc_raiders_images(self.http_session)
         await self.sync_weapon_emojis()
         self.add_view(PriceMenuView(load_watch_config()))
         await self.tree.sync()
@@ -329,13 +390,18 @@ async def handle_search(
 
     sort_label = "Giá thấp nhất" if sort == "lowest_price" else "Đề xuất"
     embed = build_offers_embed(item, offers, currency, sort_label)
-    local_img = get_local_weapon_image(item)
-    if local_img:
-        file = discord.File(local_img, filename=local_img.name)
-        embed.set_thumbnail(url=f"attachment://{local_img.name}")
-        await interaction.followup.send(embed=embed, file=file)
-    else:
+    asset_url = find_item_image_url(item)
+    if asset_url:
+        embed.set_thumbnail(url=asset_url)
         await interaction.followup.send(embed=embed)
+    else:
+        local_img = get_local_weapon_image(item)
+        if local_img:
+            file = discord.File(local_img, filename=local_img.name)
+            embed.set_thumbnail(url=f"attachment://{local_img.name}")
+            await interaction.followup.send(embed=embed, file=file)
+        else:
+            await interaction.followup.send(embed=embed)
 
 
 @bot.event
@@ -734,6 +800,22 @@ async def watchlist_item_autocomplete(
     ]
 
 
+async def item_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    q = current.strip().lower()
+    names = sorted(ITEM_IMAGE_CACHE.keys())
+    if q:
+        matches = [n for n in names if q in n]
+    else:
+        matches = names
+    return [
+        app_commands.Choice(name=n.title()[:100], value=n.title()[:100])
+        for n in matches[:25]
+    ]
+
+
 @bot.tree.command(name="price", description="Kiểm tra giá item ARC Raiders rẻ nhất trên G2G")
 @app_commands.describe(
     item="Tên item cần tìm (ví dụ: Bobcat, Blueprint, Keycard...)",
@@ -748,6 +830,14 @@ async def price_command(
     limit: app_commands.Range[int, 1, 10] = 5,
 ) -> None:
     await handle_search(interaction, item, currency, "lowest_price", limit)
+
+
+@price_command.autocomplete("item")
+async def price_item_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    return await item_autocomplete(interaction, current)
 
 
 @bot.tree.command(name="g2g", description="Tìm kiếm item ARC Raiders trên G2G với tùy chọn sắp xếp")
@@ -766,6 +856,14 @@ async def g2g_command(
     limit: app_commands.Range[int, 1, 10] = 5,
 ) -> None:
     await handle_search(interaction, item, currency, sort, limit)
+
+
+@g2g_command.autocomplete("item")
+async def g2g_item_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    return await item_autocomplete(interaction, current)
 
 
 @bot.tree.command(name="watch_start", description="Bật menu bảng giá tự động cập nhật trong kênh này")
@@ -1041,6 +1139,7 @@ async def don_chot_command(
             detail_lines.append(f"• {seller}: **`{amount:.2f}$`**")
 
     save_leaderboard(lb)
+    await refresh_bxh_board(g_key)
 
     history = load_history()
     history.append(
@@ -1070,46 +1169,223 @@ async def don_chot_command(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="bxh", description="Xem Bảng Xếp Hạng tổng tiền của mọi người")
-async def bxh_command(interaction: discord.Interaction) -> None:
+BXH_BG_IMAGE = ASSETS_DIR / "bxh_bg.jpg"
+
+
+def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    candidates = (
+        ["C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf"]
+        if bold
+        else ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"]
+    )
+    for path in candidates:
+        if Path(path).exists():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def _resolve_seller_name(seller: str, guild: Optional[discord.Guild]) -> str:
+    m = re.match(r"^<@!?(\d+)>$", seller.strip())
+    if m and guild:
+        member = guild.get_member(int(m.group(1)))
+        if member:
+            return member.display_name
+    return seller
+
+
+def render_bxh_image(g_key: str, guild: Optional[discord.Guild] = None) -> Optional[io.BytesIO]:
+    if not BXH_BG_IMAGE.exists():
+        return None
+
     lb = load_leaderboard()
-    g_key = str(interaction.guild_id or "dm")
     guild_lb: dict = lb.get(g_key, {})
+    sorted_sellers = sorted(guild_lb.items(), key=lambda x: x[1], reverse=True)
+    grand_total = sum(float(t) for _, t in sorted_sellers)
+    history = load_history()
+    total_orders = sum(1 for h in history if h.get("guild_id") == g_key)
+
+    base = Image.open(BXH_BG_IMAGE).convert("RGBA")
+    w, h = base.size
+
+    # Dark semi-transparent overlay
+    overlay = Image.new("RGBA", (w, h), (10, 10, 18, 155))
+    img = Image.alpha_composite(base, overlay)
+    draw = ImageDraw.Draw(img)
+
+    title_font = _load_font(max(28, w // 22), bold=True)
+    sub_font = _load_font(max(18, w // 38), bold=False)
+    row_font = _load_font(max(22, w // 30), bold=True)
+
+    pad_x = max(36, w // 18)
+    y = max(36, h // 14)
+
+    draw.text((pad_x, y), "Tính tiền bán súng", font=title_font, fill=(255, 215, 100, 255))
+    y += int(title_font.size * 1.45)
+
+    draw.text(
+        (pad_x, y),
+        f"Tổng tiền: {grand_total:,.2f}$   |   Số đơn: {total_orders}",
+        font=sub_font,
+        fill=(220, 220, 235, 255),
+    )
+    y += int(sub_font.size * 1.9)
+
+    # Divider line
+    draw.line([(pad_x, y), (w - pad_x, y)], fill=(255, 255, 255, 70), width=2)
+    y += 22
+
+    if not sorted_sellers:
+        draw.text((pad_x, y), "Chưa có dữ liệu. Dùng /don_chot để cập nhật.", font=row_font, fill=(200, 200, 210, 255))
+    else:
+        rank_colors = [
+            (255, 215, 0, 255),    # #1 Gold
+            (220, 225, 235, 255),  # #2 Silver
+            (235, 160, 95, 255),   # #3 Bronze
+        ]
+        for idx, (seller, total) in enumerate(sorted_sellers[:10], start=1):
+            name = _resolve_seller_name(seller, guild)
+            color = rank_colors[idx - 1] if idx <= 3 else (240, 240, 245, 255)
+            draw.text((pad_x, y), f"#{idx}  {name}", font=row_font, fill=color)
+
+            amount_text = f"{float(total):,.2f}$"
+            bbox = draw.textbbox((0, 0), amount_text, font=row_font)
+            text_w = bbox[2] - bbox[0]
+            draw.text((w - pad_x - text_w, y), amount_text, font=row_font, fill=color)
+
+            y += int(row_font.size * 1.75)
+            if y > h - 50:
+                break
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+def build_bxh_embed(g_key: str) -> discord.Embed:
+    lb = load_leaderboard()
+    guild_lb: dict = lb.get(g_key, {})
+    now_ts = int(discord.utils.utcnow().timestamp())
 
     if not guild_lb:
-        await interaction.response.send_message(
-            "Chưa có dữ liệu bảng xếp hạng. Hãy chốt đơn bằng `/don_chot` để tự động lưu.",
-            ephemeral=True,
+        embed = discord.Embed(
+            title="Tính tiền bán súng",
+            description="Chưa có dữ liệu. Dùng `/don_chot` để chốt đơn và cập nhật bảng xếp hạng.",
+            color=discord.Color.purple(),
         )
-        return
+        if BXH_BG_IMAGE.exists():
+            embed.set_image(url="attachment://bxh_bg.jpg")
+        embed.set_footer(text="Tự động cập nhật khi chốt đơn")
+        return embed
 
     sorted_sellers = sorted(guild_lb.items(), key=lambda x: x[1], reverse=True)
-    medals = ["🥇", "🥈", "🥉"]
-    lines = []
-    grand_total = 0.0
-    for idx, (seller, total) in enumerate(sorted_sellers, start=1):
-        grand_total += float(total)
-        prefix = medals[idx - 1] if idx <= 3 else f"**#{idx}**"
-        lines.append(f"{prefix} {seller} — **`{total:.2f}$`**")
+    grand_total = sum(float(t) for _, t in sorted_sellers)
+
+    history = load_history()
+    total_orders = sum(1 for h in history if h.get("guild_id") == g_key)
+
+    lines = [
+        f"Tổng doanh thu: **`{grand_total:,.2f}$`** | Số đơn: `{total_orders}` | Cập nhật: <t:{now_ts}:R>\n"
+    ]
+    for idx, (seller, total) in enumerate(sorted_sellers[:15], start=1):
+        lines.append(f"**#{idx}** {seller} — **`{float(total):,.2f}$`**")
 
     embed = discord.Embed(
-        title="🏆 Bảng Xếp Hạng Doanh Thu",
+        title="Tính tiền bán súng",
         description="\n".join(lines),
-        color=discord.Color.gold(),
-        timestamp=discord.utils.utcnow(),
+        color=discord.Color.purple(),
     )
-    embed.set_footer(text=f"Tổng cộng toàn team: {grand_total:.2f}$")
-    await interaction.response.send_message(embed=embed)
+    if BXH_BG_IMAGE.exists():
+        embed.set_image(url="attachment://bxh_bg.jpg")
+    embed.set_footer(text="ARC Raiders G2G • Tự động cập nhật")
+    return embed
 
 
-@bot.tree.command(name="bxh_reset", description="Xóa dữ liệu Bảng Xếp Hạng của server")
-async def bxh_reset_command(interaction: discord.Interaction) -> None:
-    lb = load_leaderboard()
+async def refresh_bxh_board(g_key: str) -> None:
+    boards = load_bxh_board()
+    info = boards.get(g_key)
+    if not info:
+        return
+
+    channel_id = info.get("channel_id")
+    message_id = info.get("message_id")
+    if not channel_id:
+        return
+
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except Exception:
+            return
+
+    embed = build_bxh_embed(g_key)
+    if message_id:
+        try:
+            msg = await channel.fetch_message(message_id)
+            if BXH_BG_IMAGE.exists():
+                await msg.edit(embed=embed, attachments=[discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg")])
+            else:
+                await msg.edit(embed=embed)
+            return
+        except Exception:
+            pass
+
+    if BXH_BG_IMAGE.exists():
+        sent = await channel.send(embed=embed, file=discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg"))
+    else:
+        sent = await channel.send(embed=embed)
+    boards[g_key] = {"channel_id": channel_id, "message_id": sent.id}
+    save_bxh_board(boards)
+
+
+@bot.tree.command(name="bxh_start", description="Ghim Bảng Xếp Hạng tự động cập nhật trong kênh này")
+async def bxh_start_command(interaction: discord.Interaction) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ chủ server mới có quyền tạo bảng BXH tự động.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
     g_key = str(interaction.guild_id or "dm")
+    embed = build_bxh_embed(g_key)
+    if BXH_BG_IMAGE.exists():
+        sent = await interaction.channel.send(embed=embed, file=discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg"))
+    else:
+        sent = await interaction.channel.send(embed=embed)
+
+    boards = load_bxh_board()
+    boards[g_key] = {"channel_id": interaction.channel_id, "message_id": sent.id}
+    save_bxh_board(boards)
+    await interaction.followup.send("Đã ghim Bảng Xếp Hạng tự động cập nhật tại kênh này.", ephemeral=True)
+
+
+@bot.tree.command(name="bxh", description="Xem Bảng Xếp Hạng tổng tiền của mọi người")
+async def bxh_command(interaction: discord.Interaction) -> None:
+    g_key = str(interaction.guild_id or "dm")
+    embed = build_bxh_embed(g_key)
+    if BXH_BG_IMAGE.exists():
+        await interaction.response.send_message(embed=embed, file=discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg"))
+    else:
+        await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="bxh_reset", description="Reset toàn bộ Bảng Xếp Hạng & Lịch sử đơn hàng của server (khi rút tiền xong)")
+async def bxh_reset_command(interaction: discord.Interaction) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ chủ server mới có quyền reset BXH.", ephemeral=True)
+        return
+    g_key = str(interaction.guild_id or "dm")
+
+    lb = load_leaderboard()
     if g_key in lb:
         del lb[g_key]
         save_leaderboard(lb)
-    await interaction.response.send_message("Đã reset Bảng Xếp Hạng của server.", ephemeral=True)
+
+    history = load_history()
+    new_history = [h for h in history if h.get("guild_id") != g_key]
+    save_history(new_history)
+
+    await refresh_bxh_board(g_key)
+    await interaction.response.send_message("Đã reset toàn bộ Bảng Xếp Hạng và Lịch sử đơn hàng của server.", ephemeral=True)
 
 
 @bot.tree.command(name="rut_paypal", description="Tính phí rút tiền từ G2G về PayPal (2.99% + $1.00)")
