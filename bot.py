@@ -1,6 +1,9 @@
 import asyncio
+import ast
 import json
+import operator
 import os
+import re
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -16,6 +19,9 @@ from g2g_client import G2GOffer, search_arc_raiders_items
 load_dotenv()
 
 WATCHLIST_FILE = Path("watchlist.json")
+ORDERS_FILE = Path("orders.json")
+LEADERBOARD_FILE = Path("leaderboard.json")
+HISTORY_FILE = Path("order_history.json")
 DEFAULT_WATCHLIST = [
     "Bobcat IV",
     "Bobcat IV full kitted",
@@ -151,6 +157,54 @@ def load_watch_config() -> dict:
 def save_watch_config(config: dict) -> None:
     WATCHLIST_FILE.write_text(
         json.dumps(config, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def load_orders() -> dict:
+    if ORDERS_FILE.exists():
+        try:
+            return json.loads(ORDERS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_orders(orders: dict) -> None:
+    ORDERS_FILE.write_text(
+        json.dumps(orders, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def load_leaderboard() -> dict:
+    if LEADERBOARD_FILE.exists():
+        try:
+            return json.loads(LEADERBOARD_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_leaderboard(lb: dict) -> None:
+    LEADERBOARD_FILE.write_text(
+        json.dumps(lb, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def load_history() -> list:
+    if HISTORY_FILE.exists():
+        try:
+            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+
+def save_history(history: list) -> None:
+    HISTORY_FILE.write_text(
+        json.dumps(history, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
 
@@ -794,6 +848,346 @@ async def watch_remove(interaction: discord.Interaction, item: str) -> None:
         await interaction.response.send_message(f"Đã xóa **{item}** khỏi danh sách theo dõi.", ephemeral=True)
     else:
         await interaction.response.send_message(f"Không tìm thấy **{item}** trong danh sách.", ephemeral=True)
+
+
+_SAFE_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def safe_eval_math(expr: str) -> float:
+    """Safely evaluate basic arithmetic expressions (+, -, *, /)."""
+    node = ast.parse(expr.strip(), mode="eval")
+
+    def _eval(n: ast.AST) -> float:
+        if isinstance(n, ast.Expression):
+            return _eval(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return float(n.value)
+        if isinstance(n, ast.BinOp) and type(n.op) in _SAFE_OPS:
+            return _SAFE_OPS[type(n.op)](_eval(n.left), _eval(n.right))
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _SAFE_OPS:
+            return _SAFE_OPS[type(n.op)](_eval(n.operand))
+        raise ValueError("Biểu thức không hợp lệ")
+
+    return _eval(node)
+
+
+@bot.tree.command(name="tinh", description="Tính tổng tiền đơn hàng (hỗ trợ nhiều người, ví dụ: @Bonchum 3.51 + 7.2; @marco 1.98 * 2)")
+@app_commands.describe(
+    don="Nhập tên/@tag và các số tiền (cách nhau bằng dấu ; nếu có nhiều người)",
+)
+async def tinh_command(interaction: discord.Interaction, don: str) -> None:
+    parts = [p.strip() for p in re.split(r"[;\n]+", don) if p.strip()]
+    if not parts:
+        await interaction.response.send_message("Bạn chưa nhập đơn hàng cần tính.", ephemeral=True)
+        return
+
+    lines: list[str] = []
+    grand_total = 0.0
+
+    for part in parts:
+        match = re.match(r"^(.*?)\s+([0-9+\-*/().\s]+)$", part)
+        if match:
+            label = match.group(1).strip()
+            expr = match.group(2).strip()
+        else:
+            label = ""
+            expr = part
+
+        try:
+            total = safe_eval_math(expr)
+        except Exception:
+            await interaction.response.send_message(
+                f"Không thể tính biểu thức: `{part}`\nVí dụ đúng: `@Bonchum 3.51 + 7.2 + 6.48` hoặc `@marco 1.3 * 5 + 0.36 * 5`",
+                ephemeral=True,
+            )
+            return
+
+        grand_total += total
+        total_str = f"{total:.4f}".rstrip("0").rstrip(".")
+        if label:
+            lines.append(f"{label} {expr} = **{total_str}**")
+        else:
+            lines.append(f"{expr} = **{total_str}**")
+
+    if len(parts) > 1:
+        grand_str = f"{grand_total:.4f}".rstrip("0").rstrip(".")
+        lines.append(f"\n**Tổng cộng:** **{grand_str}**")
+
+    await interaction.response.send_message("\n".join(lines))
+
+
+def build_order_embed(order: dict, gross_total: Optional[float] = None) -> discord.Embed:
+    title = order.get("title") or "Bảng Tổng Hợp Đơn Hàng"
+    entries: dict = order.get("entries", {})
+
+    embed = discord.Embed(
+        title=f"📦 {title}",
+        color=discord.Color.blue(),
+        timestamp=discord.utils.utcnow(),
+    )
+
+    total_items_cost = 0.0
+    if not entries:
+        embed.description = "Chưa có ai trong đơn. Dùng `/don_them` để thêm người & món hàng."
+    else:
+        for seller, items in entries.items():
+            seller_total = sum(float(i["amount"]) for i in items)
+            total_items_cost += seller_total
+            lines = [f"• {i['desc']}: `{i['amount']:.2f}$`" for i in items]
+            lines.append(f"**Tổng phần {seller}: `{seller_total:.2f}$`**")
+            embed.add_field(name=seller, value="\n".join(lines), inline=False)
+
+    summary_lines = [f"💰 **Tổng tiền hàng:** `{total_items_cost:.2f}$`"]
+
+    if gross_total is not None:
+        g2g_fee = gross_total * 0.0999
+        net_g2g = gross_total - g2g_fee
+        diff = net_g2g - total_items_cost
+
+        summary_lines.extend(
+            [
+                f"🧾 **Tiền tổng khách trả:** `{gross_total:.2f}$`",
+                f" **Phí G2G (9.99%):** `-{g2g_fee:.2f}$`",
+                f" **Thực nhận trên G2G:** **`{net_g2g:.2f}$`**",
+                f" **Chênh lệch (Thực nhận - Tiền hàng):** `{diff:+.2f}$`",
+            ]
+        )
+
+    embed.add_field(name="Tổng kết", value="\n".join(summary_lines), inline=False)
+    embed.set_footer(text="Dùng /don_them để thêm | /don_chot <tiền_tổng> để tính phí")
+    return embed
+
+
+def is_owner(interaction: discord.Interaction) -> bool:
+    owner_id = os.getenv("OWNER_ID", "").strip()
+    if owner_id:
+        return str(interaction.user.id) == owner_id
+    if interaction.guild:
+        return interaction.guild.owner_id == interaction.user.id
+    return False
+
+
+@bot.tree.command(name="don_chot", description="Chốt đơn nhanh: nhập tiền tổng (chưa tax) + người nhận đơn, tự trừ 9.99% phí G2G và lưu BXH")
+@app_commands.describe(
+    tien_tong="Tổng tiền đơn hàng chưa trừ tax (USD)",
+    nguoi_nhan="Người nhận đơn (1 người: '@Bonchum' | Chia đều: '@Bonchum @marco' | Theo số lượng: '@marco 2 @Bonchum 8')",
+    ghi_chu="Tên đơn hoặc ghi chú ngắn (không bắt buộc)",
+)
+async def don_chot_command(
+    interaction: discord.Interaction,
+    tien_tong: float,
+    nguoi_nhan: str,
+    ghi_chu: str = "Đơn G2G",
+) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ chủ tài khoản G2G / Admin mới có quyền chốt đơn.", ephemeral=True)
+        return
+
+    if tien_tong <= 0:
+        await interaction.response.send_message("Tiền tổng phải lớn hơn 0.", ephemeral=True)
+        return
+
+    tokens = [t.strip() for t in re.split(r"[\s,;]+", nguoi_nhan.strip()) if t.strip()]
+    if not tokens:
+        await interaction.response.send_message("Bạn chưa nhập tên người nhận đơn.", ephemeral=True)
+        return
+
+    shares: list[tuple[str, float]] = []
+    i = 0
+    while i < len(tokens):
+        seller = tokens[i]
+        qty = 1.0
+        if i + 1 < len(tokens):
+            try:
+                qty = float(tokens[i + 1])
+                i += 1
+            except ValueError:
+                pass
+        shares.append((seller, qty))
+        i += 1
+
+    total_qty = sum(q for _, q in shares)
+    if total_qty <= 0:
+        await interaction.response.send_message("Tổng số lượng chia phải lớn hơn 0.", ephemeral=True)
+        return
+
+    g2g_fee = tien_tong * 0.0999
+    net_g2g = tien_tong - g2g_fee
+
+    lb = load_leaderboard()
+    g_key = str(interaction.guild_id or "dm")
+    guild_lb = lb.setdefault(g_key, {})
+
+    entries: dict = {}
+    detail_lines: list[str] = []
+    total_qty_str = f"{total_qty:g}"
+
+    for seller, qty in shares:
+        amount = round(net_g2g * (qty / total_qty), 2)
+        guild_lb[seller] = round(float(guild_lb.get(seller, 0.0)) + amount, 2)
+        qty_str = f"{qty:g}"
+        desc = f"{ghi_chu} ({qty_str}/{total_qty_str})" if len(shares) > 1 else ghi_chu
+        entries.setdefault(seller, []).append({"desc": desc, "amount": amount})
+        if len(shares) > 1:
+            detail_lines.append(f"• {seller} ({qty_str}/{total_qty_str}): **`{amount:.2f}$`**")
+        else:
+            detail_lines.append(f"• {seller}: **`{amount:.2f}$`**")
+
+    save_leaderboard(lb)
+
+    history = load_history()
+    history.append(
+        {
+            "guild_id": g_key,
+            "title": ghi_chu,
+            "gross_total": tien_tong,
+            "net_g2g": round(net_g2g, 2),
+            "timestamp": discord.utils.utcnow().strftime("%d/%m %H:%M"),
+            "entries": entries,
+        }
+    )
+    save_history(history[-100:])
+
+    embed = discord.Embed(
+        title=f"✅ Đã Chốt Đơn: {ghi_chu}",
+        description=(
+            f"🧾 **Tiền tổng (chưa tax):** `{tien_tong:.2f}$`\n"
+            f" **Phí G2G (9.99%):** `-{g2g_fee:.2f}$`\n"
+            f" **Thực nhận sau phí:** **`{net_g2g:.2f}$`**\n\n"
+            f"**Người hoàn thành:**\n" + "\n".join(detail_lines)
+        ),
+        color=discord.Color.green(),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="Đã tự động cộng vào /bxh và lưu /lich_su")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="bxh", description="Xem Bảng Xếp Hạng tổng tiền của mọi người")
+async def bxh_command(interaction: discord.Interaction) -> None:
+    lb = load_leaderboard()
+    g_key = str(interaction.guild_id or "dm")
+    guild_lb: dict = lb.get(g_key, {})
+
+    if not guild_lb:
+        await interaction.response.send_message(
+            "Chưa có dữ liệu bảng xếp hạng. Hãy chốt đơn bằng `/don_chot` để tự động lưu.",
+            ephemeral=True,
+        )
+        return
+
+    sorted_sellers = sorted(guild_lb.items(), key=lambda x: x[1], reverse=True)
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    grand_total = 0.0
+    for idx, (seller, total) in enumerate(sorted_sellers, start=1):
+        grand_total += float(total)
+        prefix = medals[idx - 1] if idx <= 3 else f"**#{idx}**"
+        lines.append(f"{prefix} {seller} — **`{total:.2f}$`**")
+
+    embed = discord.Embed(
+        title="🏆 Bảng Xếp Hạng Doanh Thu",
+        description="\n".join(lines),
+        color=discord.Color.gold(),
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text=f"Tổng cộng toàn team: {grand_total:.2f}$")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="bxh_reset", description="Xóa dữ liệu Bảng Xếp Hạng của server")
+async def bxh_reset_command(interaction: discord.Interaction) -> None:
+    lb = load_leaderboard()
+    g_key = str(interaction.guild_id or "dm")
+    if g_key in lb:
+        del lb[g_key]
+        save_leaderboard(lb)
+    await interaction.response.send_message("Đã reset Bảng Xếp Hạng của server.", ephemeral=True)
+
+
+@bot.tree.command(name="rut_paypal", description="Tính phí rút tiền từ G2G về PayPal (2.99% + $1.00)")
+@app_commands.describe(so_tien="Tổng số tiền muốn rút từ G2G về PayPal (USD)")
+async def rut_paypal_command(interaction: discord.Interaction, so_tien: float) -> None:
+    if so_tien <= 0:
+        await interaction.response.send_message("Số tiền rút phải lớn hơn 0.", ephemeral=True)
+        return
+    paypal_fee = so_tien * 0.0299 + 1.0
+    net_paypal = so_tien - paypal_fee
+    embed = discord.Embed(
+        title=" Tính Phí Rút Về PayPal",
+        description=(
+            f"💵 **Số tiền rút:** `{so_tien:.2f}$`\n"
+            f" **Phí PayPal (2.99% + $1):** `-{paypal_fee:.2f}$`\n"
+            f" **Thực nhận về PayPal:** **`{net_paypal:.2f}$`**"
+        ),
+        color=discord.Color.teal(),
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="lich_su", description="Xem lịch sử các đơn đã chốt (ai đi đơn nào)")
+@app_commands.describe(nguoi_giao="Lọc theo người giao (để trống để xem 10 đơn gần nhất)")
+async def lich_su_command(
+    interaction: discord.Interaction,
+    nguoi_giao: Optional[str] = None,
+) -> None:
+    history = load_history()
+    g_key = str(interaction.guild_id or "dm")
+    guild_history = [h for h in history if h.get("guild_id") == g_key]
+
+    if nguoi_giao:
+        target = nguoi_giao.strip().lower()
+        matched = []
+        for h in reversed(guild_history):
+            for seller, items in h.get("entries", {}).items():
+                if target in seller.lower():
+                    total = sum(float(i["amount"]) for i in items)
+                    desc = ", ".join(i["desc"] for i in items)
+                    matched.append(
+                        f"**{h['title']}** ({h['timestamp']}) — `{total:.2f}$`\n└ {desc}"
+                    )
+        if not matched:
+            await interaction.response.send_message(
+                f"Không tìm thấy đơn nào của `{nguoi_giao}`.",
+                ephemeral=True,
+            )
+            return
+        embed = discord.Embed(
+            title=f"📜 Lịch Sử Đơn Của {nguoi_giao}",
+            description="\n\n".join(matched[:10]),
+            color=discord.Color.purple(),
+        )
+        await interaction.response.send_message(embed=embed)
+        return
+
+    if not guild_history:
+        await interaction.response.send_message("Chưa có đơn nào được chốt.", ephemeral=True)
+        return
+
+    lines = []
+    for h in reversed(guild_history[-10:]):
+        sellers_summary = []
+        for seller, items in h.get("entries", {}).items():
+            s_total = sum(float(i["amount"]) for i in items)
+            sellers_summary.append(f"{seller} (`{s_total:.2f}$`)")
+        lines.append(
+            f"**{h['title']}** ({h['timestamp']}) | Tổng: `{h['gross_total']:.2f}$`\n"
+            f"└ {', '.join(sellers_summary)}"
+        )
+
+    embed = discord.Embed(
+        title="📜 Lịch Sử 10 Đơn Gần Nhất",
+        description="\n\n".join(lines),
+        color=discord.Color.purple(),
+    )
+    await interaction.response.send_message(embed=embed)
 
 
 def main() -> None:
