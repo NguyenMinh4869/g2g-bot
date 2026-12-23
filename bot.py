@@ -267,7 +267,7 @@ def build_pending_embed(g_key: str) -> discord.Embed:
     now_ts = int(discord.utils.utcnow().timestamp())
     if not pending or float(pending.get("gross", 0)) <= 0:
         embed = discord.Embed(
-            title="⏳ Tiền Đang Đợi Chuyển Về",
+            title=" Tiền Đang Đợi Chuyển Về",
             description="Hiện không có khoản tiền nào đang đợi chuyển về.\nCập nhật: " + f"<t:{now_ts}:R>",
             color=discord.Color.purple(),
         )
@@ -281,7 +281,7 @@ def build_pending_embed(g_key: str) -> discord.Embed:
     sellers: dict = pending.get("sellers", {})
 
     lines = [
-        f"💵 **Tổng tiền rút trên G2G:** `{p_gross:,.2f}$`",
+        f" **Tổng tiền rút trên G2G:** `{p_gross:,.2f}$`",
         f" **Thực nhận về PayPal (dự kiến):** **`{p_net:,.2f}$`**",
         f" **Cập nhật:** <t:{now_ts}:R>",
     ]
@@ -293,7 +293,7 @@ def build_pending_embed(g_key: str) -> discord.Embed:
             lines.append(f"• {seller}: `{s_gross:,.2f}$` → **`{s_net:,.2f}$`**")
 
     embed = discord.Embed(
-        title="⏳ Tiền Đang Đợi Chuyển Về",
+        title=" Tiền Đang Đợi Chuyển Về",
         description="\n".join(lines),
         color=discord.Color.purple(),
     )
@@ -1381,7 +1381,7 @@ def build_bxh_embed(g_key: str) -> discord.Embed:
     if pending and float(pending.get("gross", 0)) > 0:
         p_gross = float(pending["gross"])
         p_net = float(pending["net"])
-        pending_line = f"⏳ **Đang đợi chuyển về:** `{p_gross:,.2f}$` (Về PayPal: **`{p_net:,.2f}$`**)\n"
+        pending_line = f" **Đang đợi chuyển về:** `{p_gross:,.2f}$` (Về PayPal: **`{p_net:,.2f}$`**)\n"
 
     if not guild_lb:
         desc = pending_line + "Chưa có dữ liệu kỳ mới. Dùng `/don_chot` để chốt đơn và cập nhật bảng xếp hạng."
@@ -1511,7 +1511,7 @@ async def bxh_reset_command(interaction: discord.Interaction, chuyen_doi_ve: boo
         new_sellers = {seller: round(float(val), 2) for seller, val in guild_lb.items()}
         pending[g_key] = {"gross": new_gross, "net": max(0.0, new_net), "sellers": new_sellers}
         save_pending(pending)
-        msg_extra = f"\n⏳ Đã chuyển `{total_to_withdraw:,.2f}$` vào mục **Đang đợi chuyển về** (Về PayPal dự kiến: `{max(0.0, new_net):,.2f}$`)."
+        msg_extra = f"\n Đã chuyển `{total_to_withdraw:,.2f}$` vào mục **Đang đợi chuyển về** (Về PayPal dự kiến: `{max(0.0, new_net):,.2f}$`)."
 
     if g_key in lb:
         del lb[g_key]
