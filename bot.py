@@ -25,6 +25,8 @@ ORDERS_FILE = Path("orders.json")
 LEADERBOARD_FILE = Path("leaderboard.json")
 BXH_BOARD_FILE = Path("bxh_board.json")
 HISTORY_FILE = Path("order_history.json")
+PENDING_FILE = Path("pending_payout.json")
+CASHOUT_HISTORY_FILE = Path("cashout_history.json")
 DEFAULT_WATCHLIST = [
     "Bobcat IV",
     "Bobcat IV full kitted",
@@ -226,6 +228,113 @@ def save_history(history: list) -> None:
         json.dumps(history, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+
+
+def load_pending() -> dict:
+    if PENDING_FILE.exists():
+        try:
+            return json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_pending(pending: dict) -> None:
+    PENDING_FILE.write_text(
+        json.dumps(pending, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def load_cashout_history() -> list:
+    if CASHOUT_HISTORY_FILE.exists():
+        try:
+            return json.loads(CASHOUT_HISTORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+
+def save_cashout_history(history: list) -> None:
+    CASHOUT_HISTORY_FILE.write_text(
+        json.dumps(history, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def build_pending_embed(g_key: str) -> discord.Embed:
+    pending = load_pending().get(g_key)
+    now_ts = int(discord.utils.utcnow().timestamp())
+    if not pending or float(pending.get("gross", 0)) <= 0:
+        embed = discord.Embed(
+            title="⏳ Tiền Đang Đợi Chuyển Về",
+            description="Hiện không có khoản tiền nào đang đợi chuyển về.\nCập nhật: " + f"<t:{now_ts}:R>",
+            color=discord.Color.purple(),
+        )
+        if BXH_BG_IMAGE.exists():
+            embed.set_image(url="attachment://bxh_bg.jpg")
+        embed.set_footer(text="Tự động cập nhật khi /bxh_reset hoặc /da_nhan_tien")
+        return embed
+
+    p_gross = float(pending["gross"])
+    p_net = float(pending["net"])
+    sellers: dict = pending.get("sellers", {})
+
+    lines = [
+        f"💵 **Tổng tiền rút trên G2G:** `{p_gross:,.2f}$`",
+        f" **Thực nhận về PayPal (dự kiến):** **`{p_net:,.2f}$`**",
+        f" **Cập nhật:** <t:{now_ts}:R>",
+    ]
+    if sellers and p_gross > 0:
+        lines.append("\n**Chi tiết chia từng người (sau phí PayPal):**")
+        for seller, s_val in sorted(sellers.items(), key=lambda x: x[1], reverse=True):
+            s_gross = float(s_val)
+            s_net = round(p_net * (s_gross / p_gross), 2)
+            lines.append(f"• {seller}: `{s_gross:,.2f}$` → **`{s_net:,.2f}$`**")
+
+    embed = discord.Embed(
+        title="⏳ Tiền Đang Đợi Chuyển Về",
+        description="\n".join(lines),
+        color=discord.Color.purple(),
+    )
+    if BXH_BG_IMAGE.exists():
+        embed.set_image(url="attachment://bxh_bg.jpg")
+    embed.set_footer(text="Dùng /da_nhan_tien khi tiền đã về PayPal")
+    return embed
+
+
+async def refresh_pending_board(g_key: str) -> None:
+    boards = load_bxh_board()
+    info = boards.get(f"{g_key}_pending")
+    if not info:
+        return
+    channel_id = info.get("channel_id")
+    message_id = info.get("message_id")
+    if not channel_id:
+        return
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except Exception:
+            return
+    embed = build_pending_embed(g_key)
+    if message_id:
+        try:
+            msg = await channel.fetch_message(message_id)
+            if BXH_BG_IMAGE.exists():
+                await msg.edit(embed=embed, attachments=[discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg")])
+            else:
+                await msg.edit(embed=embed)
+            return
+        except Exception:
+            pass
+    if BXH_BG_IMAGE.exists():
+        sent = await channel.send(embed=embed, file=discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg"))
+    else:
+        sent = await channel.send(embed=embed)
+    boards[f"{g_key}_pending"] = {"channel_id": channel_id, "message_id": sent.id}
+    save_bxh_board(boards)
 
 
 ARC_ASSETS_PAGES = [
@@ -1266,11 +1375,19 @@ def build_bxh_embed(g_key: str) -> discord.Embed:
     lb = load_leaderboard()
     guild_lb: dict = lb.get(g_key, {})
     now_ts = int(discord.utils.utcnow().timestamp())
+    pending = load_pending().get(g_key)
+
+    pending_line = ""
+    if pending and float(pending.get("gross", 0)) > 0:
+        p_gross = float(pending["gross"])
+        p_net = float(pending["net"])
+        pending_line = f"⏳ **Đang đợi chuyển về:** `{p_gross:,.2f}$` (Về PayPal: **`{p_net:,.2f}$`**)\n"
 
     if not guild_lb:
+        desc = pending_line + "Chưa có dữ liệu kỳ mới. Dùng `/don_chot` để chốt đơn và cập nhật bảng xếp hạng."
         embed = discord.Embed(
             title="Tính tiền bán súng",
-            description="Chưa có dữ liệu. Dùng `/don_chot` để chốt đơn và cập nhật bảng xếp hạng.",
+            description=desc,
             color=discord.Color.purple(),
         )
         if BXH_BG_IMAGE.exists():
@@ -1285,8 +1402,11 @@ def build_bxh_embed(g_key: str) -> discord.Embed:
     total_orders = sum(1 for h in history if h.get("guild_id") == g_key)
 
     lines = [
-        f"Tổng doanh thu: **`{grand_total:,.2f}$`** | Số đơn: `{total_orders}` | Cập nhật: <t:{now_ts}:R>\n"
+        f"Tổng doanh thu: **`{grand_total:,.2f}$`** | Số đơn: `{total_orders}` | Cập nhật: <t:{now_ts}:R>"
     ]
+    if pending_line:
+        lines.append(pending_line.strip())
+    lines.append("")
     for idx, (seller, total) in enumerate(sorted_sellers[:15], start=1):
         lines.append(f"**#{idx}** {seller} — **`{float(total):,.2f}$`**")
 
@@ -1368,14 +1488,31 @@ async def bxh_command(interaction: discord.Interaction) -> None:
         await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="bxh_reset", description="Reset toàn bộ Bảng Xếp Hạng & Lịch sử đơn hàng của server (khi rút tiền xong)")
-async def bxh_reset_command(interaction: discord.Interaction) -> None:
+@bot.tree.command(name="bxh_reset", description="Reset BXH & Lịch sử đơn (mặc định chuyển tổng tiền sang mục Đang đợi chuyển về)")
+@app_commands.describe(
+    chuyen_doi_ve="Có chuyển tổng tiền hiện tại sang mục 'Đang đợi chuyển về' không (mặc định: Có)"
+)
+async def bxh_reset_command(interaction: discord.Interaction, chuyen_doi_ve: bool = True) -> None:
     if not is_owner(interaction):
         await interaction.response.send_message("Chỉ chủ server mới có quyền reset BXH.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True)
     g_key = str(interaction.guild_id or "dm")
 
     lb = load_leaderboard()
+    guild_lb = lb.get(g_key, {})
+    total_to_withdraw = sum(float(v) for v in guild_lb.values())
+
+    msg_extra = ""
+    if chuyen_doi_ve and total_to_withdraw > 0:
+        pending = load_pending()
+        new_gross = round(total_to_withdraw, 2)
+        new_net = round(new_gross - (new_gross * 0.0299 + 1.0), 2)
+        new_sellers = {seller: round(float(val), 2) for seller, val in guild_lb.items()}
+        pending[g_key] = {"gross": new_gross, "net": max(0.0, new_net), "sellers": new_sellers}
+        save_pending(pending)
+        msg_extra = f"\n⏳ Đã chuyển `{total_to_withdraw:,.2f}$` vào mục **Đang đợi chuyển về** (Về PayPal dự kiến: `{max(0.0, new_net):,.2f}$`)."
+
     if g_key in lb:
         del lb[g_key]
         save_leaderboard(lb)
@@ -1385,7 +1522,89 @@ async def bxh_reset_command(interaction: discord.Interaction) -> None:
     save_history(new_history)
 
     await refresh_bxh_board(g_key)
-    await interaction.response.send_message("Đã reset toàn bộ Bảng Xếp Hạng và Lịch sử đơn hàng của server.", ephemeral=True)
+    await refresh_pending_board(g_key)
+    await interaction.followup.send(
+        f"Đã reset Bảng Xếp Hạng và Lịch sử đơn hàng của server.{msg_extra}",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="da_nhan_tien", description="Xác nhận tiền từ G2G đã về PayPal (xóa mục Đang đợi chuyển về)")
+async def da_nhan_tien_command(interaction: discord.Interaction) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ chủ server mới có quyền dùng lệnh này.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    g_key = str(interaction.guild_id or "dm")
+    pending = load_pending()
+    if g_key in pending:
+        item = pending[g_key]
+        if float(item.get("gross", 0)) > 0:
+            ch_list = load_cashout_history()
+            ch_list.append(
+                {
+                    "guild_id": g_key,
+                    "gross": item["gross"],
+                    "net": item["net"],
+                    "sellers": item.get("sellers", {}),
+                    "timestamp": discord.utils.utcnow().strftime("%d/%m %H:%M"),
+                }
+            )
+            save_cashout_history(ch_list[-100:])
+        del pending[g_key]
+        save_pending(pending)
+    await refresh_bxh_board(g_key)
+    await refresh_pending_board(g_key)
+    await interaction.followup.send("Đã xác nhận nhận tiền — đã lưu vào `/lich_su_cashout` và reset bảng đợi.", ephemeral=True)
+
+
+@bot.tree.command(name="lich_su_cashout", description="Xem lịch sử các lần đã rút tiền về PayPal")
+async def lich_su_cashout_command(interaction: discord.Interaction) -> None:
+    g_key = str(interaction.guild_id or "dm")
+    ch_list = [c for c in load_cashout_history() if c.get("guild_id") == g_key]
+    if not ch_list:
+        await interaction.response.send_message("Chưa có lịch sử cashout nào.", ephemeral=True)
+        return
+
+    lines = []
+    for c in reversed(ch_list[-10:]):
+        p_gross = float(c.get("gross", 0))
+        p_net = float(c.get("net", 0))
+        sellers: dict = c.get("sellers", {})
+        s_parts = []
+        if sellers and p_gross > 0:
+            for s, v in sorted(sellers.items(), key=lambda x: x[1], reverse=True):
+                s_net = round(p_net * (float(v) / p_gross), 2)
+                s_parts.append(f"{s}: `{s_net:,.2f}$`")
+        detail = f"\n└ {', '.join(s_parts)}" if s_parts else ""
+        lines.append(
+            f"**{c['timestamp']}** — Rút `{p_gross:,.2f}$` → Về PayPal: **`{p_net:,.2f}$`**{detail}"
+        )
+
+    embed = discord.Embed(
+        title="💳 Lịch Sử Cashout PayPal",
+        description="\n\n".join(lines),
+        color=discord.Color.teal(),
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="doi_tien_start", description="Ghim bảng Tiền Đang Đợi Chuyển Về tự động cập nhật trong kênh này")
+async def doi_tien_start_command(interaction: discord.Interaction) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ chủ server mới có quyền tạo bảng này.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    g_key = str(interaction.guild_id or "dm")
+    embed = build_pending_embed(g_key)
+    if BXH_BG_IMAGE.exists():
+        sent = await interaction.channel.send(embed=embed, file=discord.File(BXH_BG_IMAGE, filename="bxh_bg.jpg"))
+    else:
+        sent = await interaction.channel.send(embed=embed)
+    boards = load_bxh_board()
+    boards[f"{g_key}_pending"] = {"channel_id": interaction.channel_id, "message_id": sent.id}
+    save_bxh_board(boards)
+    await interaction.followup.send("Đã ghim bảng **Tiền Đang Đợi Chuyển Về** tại kênh này.", ephemeral=True)
 
 
 @bot.tree.command(name="rut_paypal", description="Tính phí rút tiền từ G2G về PayPal (2.99% + $1.00)")
@@ -1399,7 +1618,7 @@ async def rut_paypal_command(interaction: discord.Interaction, so_tien: float) -
     embed = discord.Embed(
         title=" Tính Phí Rút Về PayPal",
         description=(
-            f"💵 **Số tiền rút:** `{so_tien:.2f}$`\n"
+            f" **Số tiền rút:** `{so_tien:.2f}$`\n"
             f" **Phí PayPal (2.99% + $1):** `-{paypal_fee:.2f}$`\n"
             f" **Thực nhận về PayPal:** **`{net_paypal:.2f}$`**"
         ),

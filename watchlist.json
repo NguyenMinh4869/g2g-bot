@@ -2,7 +2,7 @@
   "channel_id": 1584868839034855424,
   "message_id": 1584904791144927363,
   "interval_minutes": 5,
-  "currency": "VND",
+  "currency": "USD",
   "items": [
     "Bobcat IV",
     "Tempest IV",
@@ -13,6 +13,6 @@
     "Vulcano full attachment",
     "Renegade IV full attachment"
   ],
-  "view_weapon": "all",
+  "view_weapon": "bobcat",
   "view_mode": "cheapest"
 }
