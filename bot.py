@@ -27,6 +27,8 @@ BXH_BOARD_FILE = Path("bxh_board.json")
 HISTORY_FILE = Path("order_history.json")
 PENDING_FILE = Path("pending_payout.json")
 CASHOUT_HISTORY_FILE = Path("cashout_history.json")
+PAYPAL_USD_TO_VND_RATE = 25268.597  # Tỷ giá quy đổi PayPal (1 USD = 25,268.597 VND)
+PAYPAL_BANK_FEE_VND = 60000         # Phí rút cố định từ PayPal về ngân hàng VN
 DEFAULT_WATCHLIST = [
     "Bobcat IV",
     "Bobcat IV full kitted",
@@ -278,19 +280,31 @@ def build_pending_embed(g_key: str) -> discord.Embed:
 
     p_gross = float(pending["gross"])
     p_net = float(pending["net"])
+    p_net_vnd = round(p_net * PAYPAL_USD_TO_VND_RATE)
+    p_bank_vnd = max(0, p_net_vnd - PAYPAL_BANK_FEE_VND)
     sellers: dict = pending.get("sellers", {})
+    active_sellers = {k: v for k, v in sellers.items() if float(v) > 0}
+    num_sellers = len(active_sellers)
+    bank_fee_each = round(PAYPAL_BANK_FEE_VND / num_sellers) if num_sellers > 0 else 0
 
     lines = [
         f" **Tổng tiền rút trên G2G:** `{p_gross:,.2f}$`",
-        f" **Thực nhận về PayPal (dự kiến):** **`{p_net:,.2f}$`**",
+        f" **Thực nhận về PayPal (dự kiến):** **`{p_net:,.2f}$`** (`≈ {p_net_vnd:,}đ`)",
+        f" **Tỷ giá PayPal:** `1 USD = {PAYPAL_USD_TO_VND_RATE:,.3f} VND`",
+        f" **Phí rút về ngân hàng VN:** `-{PAYPAL_BANK_FEE_VND:,}đ` (`-{bank_fee_each:,}đ`/người)",
+        f" **Thực nhận về bank (dự kiến):** **`{p_bank_vnd:,}đ`**",
         f" **Cập nhật:** <t:{now_ts}:R>",
     ]
-    if sellers and p_gross > 0:
-        lines.append("\n**Chi tiết chia từng người (sau phí PayPal):**")
-        for seller, s_val in sorted(sellers.items(), key=lambda x: x[1], reverse=True):
+    if active_sellers and p_gross > 0:
+        lines.append("\n**Chi tiết chia từng người (sau phí PayPal & chia đều phí bank):**")
+        for seller, s_val in sorted(active_sellers.items(), key=lambda x: x[1], reverse=True):
             s_gross = float(s_val)
             s_net = round(p_net * (s_gross / p_gross), 2)
-            lines.append(f"• {seller}: `{s_gross:,.2f}$` → **`{s_net:,.2f}$`**")
+            s_paypal_vnd = round(s_net * PAYPAL_USD_TO_VND_RATE)
+            s_bank_vnd = max(0, s_paypal_vnd - bank_fee_each)
+            lines.append(
+                f"• {seller}: `{s_gross:,.2f}$` → `{s_net:,.2f}$` (`{s_paypal_vnd:,}đ` - `{bank_fee_each:,}đ`) → **`{s_bank_vnd:,}đ`**"
+            )
 
     embed = discord.Embed(
         title=" Tiền Đang Đợi Chuyển Về",
@@ -1507,7 +1521,7 @@ async def bxh_reset_command(interaction: discord.Interaction, chuyen_doi_ve: boo
     if chuyen_doi_ve and total_to_withdraw > 0:
         pending = load_pending()
         new_gross = round(total_to_withdraw, 2)
-        new_net = round(new_gross - (new_gross * 0.0299 + 1.0), 2)
+        new_net = round(new_gross - (new_gross * 0.0299 + 0.99), 2)
         new_sellers = {seller: round(float(val), 2) for seller, val in guild_lb.items()}
         pending[g_key] = {"gross": new_gross, "net": max(0.0, new_net), "sellers": new_sellers}
         save_pending(pending)
@@ -1607,19 +1621,19 @@ async def doi_tien_start_command(interaction: discord.Interaction) -> None:
     await interaction.followup.send("Đã ghim bảng **Tiền Đang Đợi Chuyển Về** tại kênh này.", ephemeral=True)
 
 
-@bot.tree.command(name="rut_paypal", description="Tính phí rút tiền từ G2G về PayPal (2.99% + $1.00)")
+@bot.tree.command(name="rut_paypal", description="Tính phí rút tiền từ G2G về PayPal (2.99% + $0.99)")
 @app_commands.describe(so_tien="Tổng số tiền muốn rút từ G2G về PayPal (USD)")
 async def rut_paypal_command(interaction: discord.Interaction, so_tien: float) -> None:
     if so_tien <= 0:
         await interaction.response.send_message("Số tiền rút phải lớn hơn 0.", ephemeral=True)
         return
-    paypal_fee = so_tien * 0.0299 + 1.0
+    paypal_fee = so_tien * 0.0299 + 0.99
     net_paypal = so_tien - paypal_fee
     embed = discord.Embed(
         title=" Tính Phí Rút Về PayPal",
         description=(
             f" **Số tiền rút:** `{so_tien:.2f}$`\n"
-            f" **Phí PayPal (2.99% + $1):** `-{paypal_fee:.2f}$`\n"
+            f" **Phí PayPal (2.99% + $0.99):** `-{paypal_fee:.2f}$`\n"
             f" **Thực nhận về PayPal:** **`{net_paypal:.2f}$`**"
         ),
         color=discord.Color.teal(),
