@@ -1764,6 +1764,122 @@ async def trade_command(
     await interaction.response.send_message(embed=embed)
 
 
+@bot.tree.command(name="trade_lai", description="Tính vốn, doanh thu, lời/lỗ khi thu mua súng bán G2G (không tính phí bank -60k)")
+@app_commands.describe(
+    so_luong="Số lượng khẩu súng thu mua",
+    ten_sung="Tên khẩu súng (có gợi ý tự động)",
+    gia_mua_vnd="Giá thu mua 1 khẩu (VND, ví dụ: 5000, 10000)",
+    gia_ban_usd="Giá bán 1 khẩu trên G2G (USD, ví dụ: 0.55, 0.8, 1.2)",
+    tru_phi_co_dinh="Trừ phí rút cố định G2G→PayPal $0.99/lần không? (mặc định: Có)",
+)
+@app_commands.autocomplete(ten_sung=item_autocomplete)
+async def trade_lai_command(
+    interaction: discord.Interaction,
+    so_luong: app_commands.Range[int, 1, 10000],
+    ten_sung: str,
+    gia_mua_vnd: int,
+    gia_ban_usd: float,
+    tru_phi_co_dinh: bool = True,
+) -> None:
+    if gia_mua_vnd <= 0 or gia_ban_usd <= 0:
+        await interaction.response.send_message(
+            "Giá thu mua và giá bán phải lớn hơn 0.", ephemeral=True
+        )
+        return
+
+    g2g_fee_rate = 0.0999
+    pp_fee_rate = 0.0299
+    fixed_fee_usd = 0.99 if tru_phi_co_dinh else 0.0
+    net_ratio = (1.0 - g2g_fee_rate) * (1.0 - pp_fee_rate)
+
+    tong_von_vnd = so_luong * gia_mua_vnd
+    doanh_thu_usd = so_luong * gia_ban_usd
+    sau_phi_g2g_usd = doanh_thu_usd * (1.0 - g2g_fee_rate)
+    phi_g2g_usd = doanh_thu_usd - sau_phi_g2g_usd
+    phi_pp_pct_usd = sau_phi_g2g_usd * pp_fee_rate
+    thuc_nhan_usd = sau_phi_g2g_usd - phi_pp_pct_usd - fixed_fee_usd
+    thuc_nhan_vnd = round(thuc_nhan_usd * PAYPAL_USD_TO_VND_RATE)
+
+    loi_nhuan_vnd = thuc_nhan_vnd - tong_von_vnd
+    loi_nhuan_1_vnd = loi_nhuan_vnd / so_luong
+    roi_pct = (loi_nhuan_vnd / tong_von_vnd) * 100.0
+
+    # Phân tích điểm hòa vốn (không tính -60k bank)
+    net_1_vnd = gia_ban_usd * net_ratio * PAYPAL_USD_TO_VND_RATE
+    lai_1_chua_fixed_vnd = net_1_vnd - gia_mua_vnd
+    hoa_von_ban_usd = (
+        ((tong_von_vnd / PAYPAL_USD_TO_VND_RATE) + fixed_fee_usd)
+        / (so_luong * net_ratio)
+    )
+
+    if loi_nhuan_vnd > 0:
+        status_text = f"🟢 **CÓ LỜI: `+{loi_nhuan_vnd:,}đ`** (`+{roi_pct:.1f}%` vốn)"
+        color = discord.Color.green()
+    elif loi_nhuan_vnd == 0:
+        status_text = "🟡 **HÒA VỐN: `0đ`**"
+        color = discord.Color.gold()
+    else:
+        status_text = f"🔴 **LỖ: `{loi_nhuan_vnd:,}đ`** (`{roi_pct:.1f}%` vốn)"
+        color = discord.Color.red()
+
+    fixed_line = (
+        f"• Phí cố định G2G→PayPal: `-{fixed_fee_usd:.2f}$` (`≈ -{round(fixed_fee_usd * PAYPAL_USD_TO_VND_RATE):,}đ`)\n"
+        if tru_phi_co_dinh
+        else "• Phí cố định G2G→PayPal: `Không tính`\n"
+    )
+
+    lines = [
+        f"🔫 **Súng:** `{so_luong}` × **{ten_sung}**",
+        f"🛒 **Tổng vốn thu mua:** `{gia_mua_vnd:,}đ` × `{so_luong}` = **`{tong_von_vnd:,}đ`**",
+        f"🏷️ **Tổng doanh thu G2G:** `{gia_ban_usd:,.3f}$` × `{so_luong}` = **`{doanh_thu_usd:,.2f}$`**",
+        "",
+        "**Chi tiết phí (không tính -60k rút bank):**",
+        f"• Phí bán G2G (9.99%): `-{phi_g2g_usd:,.2f}$`",
+        f"• Phí rút PayPal (2.99%): `-{phi_pp_pct_usd:,.2f}$`",
+        fixed_line.rstrip("\n"),
+        f"• **Thực nhận về PayPal:** **`{thuc_nhan_usd:,.2f}$`** (`≈ {thuc_nhan_vnd:,}đ`)",
+        "",
+        status_text,
+        f"• Trung bình mỗi khẩu: **`{round(loi_nhuan_1_vnd):+,}đ`** / khẩu",
+        "",
+        "**Mốc hòa vốn / khi nào có lời:**",
+        f"• Giá bán tối thiểu để hòa vốn (lô `{so_luong}` khẩu): **`{hoa_von_ban_usd:,.3f}$`** / khẩu",
+    ]
+
+    if lai_1_chua_fixed_vnd > 0:
+        if tru_phi_co_dinh:
+            fixed_vnd = fixed_fee_usd * PAYPAL_USD_TO_VND_RATE
+            min_qty = int(fixed_vnd // lai_1_chua_fixed_vnd) + 1
+            lines.append(
+                f"• Số lượng tối thiểu để có lời (bù `$0.99`): từ **`{min_qty}` khẩu** *(chênh `{round(lai_1_chua_fixed_vnd):,}đ`/khẩu)*"
+            )
+        else:
+            lines.append(
+                f"• Lời ngay từ **`1` khẩu** *(chênh `+{round(lai_1_chua_fixed_vnd):,}đ`/khẩu sau phí %)*"
+            )
+    else:
+        hoa_von_1_usd = (gia_mua_vnd / PAYPAL_USD_TO_VND_RATE) / net_ratio
+        lines.append(
+            f"• ⚠️ Với giá thu `{gia_mua_vnd:,}đ` và bán `{gia_ban_usd:,.3f}$`, **thu càng nhiều càng lỗ** (cần bán trên `{hoa_von_1_usd:,.3f}$`/khẩu)."
+        )
+
+    embed = discord.Embed(
+        title=f"📈 Tính Lời/Lỗ Trade: {ten_sung}",
+        description="\n".join(lines),
+        color=color,
+    )
+    local_img = get_local_weapon_image(ten_sung)
+    embed.set_footer(
+        text=f"Tỷ giá PayPal: 1 USD = {PAYPAL_USD_TO_VND_RATE:,.3f} VND • Không tính phí -60,000đ rút bank"
+    )
+    if local_img:
+        file = discord.File(local_img, filename=local_img.name)
+        embed.set_thumbnail(url=f"attachment://{local_img.name}")
+        await interaction.response.send_message(embed=embed, file=file)
+    else:
+        await interaction.response.send_message(embed=embed)
+
+
 def main() -> None:
     token = os.getenv("DISCORD_TOKEN")
     if not token:
