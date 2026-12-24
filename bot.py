@@ -288,23 +288,18 @@ def build_pending_embed(g_key: str) -> discord.Embed:
     bank_fee_each = round(PAYPAL_BANK_FEE_VND / num_sellers) if num_sellers > 0 else 0
 
     lines = [
-        f" **Tổng tiền rút trên G2G:** `{p_gross:,.2f}$`",
-        f" **Thực nhận về PayPal (dự kiến):** **`{p_net:,.2f}$`** (`≈ {p_net_vnd:,}đ`)",
-        f" **Tỷ giá PayPal:** `1 USD = {PAYPAL_USD_TO_VND_RATE:,.3f} VND`",
-        f" **Phí rút về ngân hàng VN:** `-{PAYPAL_BANK_FEE_VND:,}đ` (`-{bank_fee_each:,}đ`/người)",
-        f" **Thực nhận về bank (dự kiến):** **`{p_bank_vnd:,}đ`**",
+        f"💵 **Rút G2G:** `{p_gross:,.2f}$` → **PayPal:** `{p_net:,.2f}$` (`≈ {p_net_vnd:,}đ`)",
+        f" **Về Bank:** **`{p_bank_vnd:,}đ`** *(đã trừ `{PAYPAL_BANK_FEE_VND:,}đ` phí bank)*",
         f" **Cập nhật:** <t:{now_ts}:R>",
     ]
     if active_sellers and p_gross > 0:
-        lines.append("\n**Chi tiết chia từng người (sau phí PayPal & chia đều phí bank):**")
+        lines.append("\n**Chia từng người:**")
         for seller, s_val in sorted(active_sellers.items(), key=lambda x: x[1], reverse=True):
             s_gross = float(s_val)
             s_net = round(p_net * (s_gross / p_gross), 2)
             s_paypal_vnd = round(s_net * PAYPAL_USD_TO_VND_RATE)
             s_bank_vnd = max(0, s_paypal_vnd - bank_fee_each)
-            lines.append(
-                f"• {seller}: `{s_gross:,.2f}$` → `{s_net:,.2f}$` (`{s_paypal_vnd:,}đ` - `{bank_fee_each:,}đ`) → **`{s_bank_vnd:,}đ`**"
-            )
+            lines.append(f"• {seller}: `{s_gross:,.2f}$` → **`{s_bank_vnd:,}đ`**")
 
     embed = discord.Embed(
         title=" Tiền Đang Đợi Chuyển Về",
