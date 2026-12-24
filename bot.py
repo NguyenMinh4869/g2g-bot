@@ -1694,6 +1694,76 @@ async def lich_su_command(
     await interaction.response.send_message(embed=embed)
 
 
+@bot.tree.command(name="trade", description="Tính giá thu mua súng tại VN để bán G2G sau khi trừ hết phí (mặc định lãi 40%)")
+@app_commands.describe(
+    gia_ban_usd="Giá bán 1 khẩu trên G2G (USD, ví dụ: 0.55, 0.8, 0.94, 1.3)",
+    bien_loi_nhuan="Biên lợi nhuận mong muốn (%, mặc định: 40)",
+    ten_mon="Tên súng / ghi chú (không bắt buộc)",
+    so_luong="Số lượng muốn tính tổng (mặc định: 1)",
+)
+async def trade_command(
+    interaction: discord.Interaction,
+    gia_ban_usd: float,
+    bien_loi_nhuan: app_commands.Range[float, 0.0, 99.0] = 40.0,
+    ten_mon: str = "Item ARC Raiders",
+    so_luong: app_commands.Range[int, 1, 1000] = 1,
+) -> None:
+    if gia_ban_usd <= 0:
+        await interaction.response.send_message("Giá bán phải lớn hơn 0.", ephemeral=True)
+        return
+
+    net_ratio = 0.9001 * 0.9701  # sau phí G2G 9.99% & phí G2G->PayPal 2.99%
+    net_usd_1 = gia_ban_usd * net_ratio
+    net_vnd_1 = net_usd_1 * PAYPAL_USD_TO_VND_RATE
+
+    max_buy_40 = net_vnd_1 * 0.60
+    max_buy_50 = net_vnd_1 * 0.50
+    max_buy_custom = net_vnd_1 * (1 - bien_loi_nhuan / 100.0)
+    profit_custom = net_vnd_1 - max_buy_custom
+    fixed_fee_vnd = PAYPAL_USD_TO_VND_RATE * 1.0 + PAYPAL_BANK_FEE_VND
+    breakeven_qty = int(fixed_fee_vnd // profit_custom) + 1 if profit_custom > 0 else 0
+
+    desc_lines = [
+        f"🏷️ **Giá bán G2G:** `{gia_ban_usd:,.2f}$` / khẩu",
+        f"💸 **Thực nhận sau phí % (12.68%):** `{net_usd_1:,.3f}$` (`≈ {round(net_vnd_1):,}đ`)",
+        f"🎯 **Giá thu tối đa (lãi {bien_loi_nhuan:g}%):** **`{round(max_buy_custom):,}đ`** / khẩu *(lãi `{round(profit_custom):,}đ`)*",
+    ]
+    if breakeven_qty > 0:
+        desc_lines.append(
+            f"⚖️ **Bắt đầu có lãi:** Từ **`{breakeven_qty}` khẩu** *(bù đủ phí cố định `{round(fixed_fee_vnd):,}đ`/lần rút)*"
+        )
+    desc_lines.extend(
+        [
+            "",
+            f"📊 **Tham khảo nhanh:**",
+            f"• Lãi **40%**: thu tối đa `{round(max_buy_40):,}đ` / khẩu",
+            f"• Lãi **50%**: thu tối đa `{round(max_buy_50):,}đ` / khẩu",
+        ]
+    )
+
+    if so_luong > 1:
+        total_net_vnd = net_vnd_1 * so_luong
+        total_buy_vnd = max_buy_custom * so_luong
+        total_profit_vnd = total_net_vnd - total_buy_vnd
+        desc_lines.extend(
+            [
+                "",
+                f"📦 **Tổng cho `{so_luong}` khẩu:**",
+                f"• Tổng vốn thu: `{round(total_buy_vnd):,}đ`",
+                f"• Tổng thực nhận: `{round(total_net_vnd):,}đ`",
+                f"• Tổng lãi ({bien_loi_nhuan:g}%): **`{round(total_profit_vnd):,}đ`**",
+            ]
+        )
+
+    embed = discord.Embed(
+        title=f"🔁 Tính Giá Trade: {ten_mon}",
+        description="\n".join(desc_lines),
+        color=discord.Color.blue(),
+    )
+    embed.set_footer(text=f"Tỷ giá PayPal: {PAYPAL_USD_TO_VND_RATE:,.3f}đ/USD • Chưa trừ phí cố định (~85,269đ/lần rút)")
+    await interaction.response.send_message(embed=embed)
+
+
 def main() -> None:
     token = os.getenv("DISCORD_TOKEN")
     if not token:
