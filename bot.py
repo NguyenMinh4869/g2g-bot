@@ -1694,6 +1694,103 @@ async def lich_su_command(
     await interaction.response.send_message(embed=embed)
 
 
+async def order_history_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    g_key = str(interaction.guild_id or "dm")
+    history = load_history()
+    query = (current or "").strip().lower()
+    choices: list[app_commands.Choice[str]] = []
+
+    for h in reversed(history):
+        if h.get("guild_id") != g_key:
+            continue
+        ts = str(h.get("timestamp", ""))
+        gross = float(h.get("gross_total", 0))
+        net = float(h.get("net_g2g", 0))
+        sellers = [
+            _resolve_seller_name(s, interaction.guild)
+            for s in h.get("entries", {}).keys()
+        ]
+        sellers_text = ", ".join(sellers)
+        label = f"{ts} | {gross:.2f}$ (net {net:.2f}$) | {sellers_text}"
+        if query and query not in label.lower():
+            continue
+        value = f"{ts}|{gross}|{net}"
+        choices.append(app_commands.Choice(name=label[:100], value=value[:100]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(name="don_xoa", description="Xóa 1 đơn bị sai / hoàn tiền khỏi lịch sử và tự trừ tiền trên BXH")
+@app_commands.describe(don="Chọn đơn cần xóa (gõ ngày/giờ, số tiền hoặc tên người giao để lọc)")
+@app_commands.autocomplete(don=order_history_autocomplete)
+async def don_xoa_command(interaction: discord.Interaction, don: str) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message(
+            "Chỉ chủ server mới có quyền xóa đơn khỏi BXH.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    g_key = str(interaction.guild_id or "dm")
+    history = load_history()
+
+    target_idx: Optional[int] = None
+    for idx in range(len(history) - 1, -1, -1):
+        h = history[idx]
+        if h.get("guild_id") != g_key:
+            continue
+        key = f"{h.get('timestamp', '')}|{float(h.get('gross_total', 0))}|{float(h.get('net_g2g', 0))}"
+        if key == don:
+            target_idx = idx
+            break
+
+    if target_idx is None:
+        await interaction.followup.send(
+            "Không tìm thấy đơn đã chọn (có thể đã bị xóa trước đó).",
+            ephemeral=True,
+        )
+        return
+
+    removed = history.pop(target_idx)
+    save_history(history)
+
+    lb = load_leaderboard()
+    guild_lb: dict = lb.get(g_key, {})
+    deducted_lines: list[str] = []
+    for seller, items in removed.get("entries", {}).items():
+        amount = round(sum(float(i["amount"]) for i in items), 2)
+        if seller in guild_lb:
+            new_val = round(float(guild_lb[seller]) - amount, 2)
+            if new_val <= 0:
+                del guild_lb[seller]
+            else:
+                guild_lb[seller] = new_val
+        deducted_lines.append(f"• {seller}: `-{amount:,.2f}$`")
+
+    if guild_lb:
+        lb[g_key] = guild_lb
+    elif g_key in lb:
+        del lb[g_key]
+    save_leaderboard(lb)
+
+    await refresh_bxh_board(g_key)
+
+    embed = discord.Embed(
+        title="🗑️ Đã Xóa Đơn Khỏi BXH",
+        description=(
+            f"**{removed.get('title', 'Đơn G2G')}** ({removed.get('timestamp', '')})\n"
+            f"Tổng gốc: `{float(removed.get('gross_total', 0)):.2f}$` | Thực nhận: `{float(removed.get('net_g2g', 0)):.2f}$`\n\n"
+            f"**Đã trừ trên BXH:**\n" + ("\n".join(deducted_lines) if deducted_lines else "Không có")
+        ),
+        color=discord.Color.red(),
+    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
 @bot.tree.command(name="trade", description="Tính giá thu mua súng tại VN để bán G2G sau khi trừ hết phí (mặc định lãi 40%)")
 @app_commands.describe(
     gia_ban_usd="Giá bán 1 khẩu trên G2G (USD, ví dụ: 0.55, 0.8, 0.94, 1.3)",
