@@ -1,6 +1,6 @@
 {
   "channel_id": 1584868839034855424,
-  "message_id": 1586058397810299013,
+  "message_id": 1584904791144927363,
   "interval_minutes": 5,
   "currency": "USD",
   "items": [
@@ -14,5 +14,5 @@
     "Renegade IV full attachment"
   ],
   "view_weapon": "tempest",
-  "view_mode": "cheapest"
+  "view_mode": "full_kit"
 }

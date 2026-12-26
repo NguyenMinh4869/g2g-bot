@@ -1649,9 +1649,12 @@ async def lich_su_command(
     if nguoi_giao:
         target = nguoi_giao.strip().lower()
         matched = []
+        display_name = _resolve_seller_name(nguoi_giao.strip(), interaction.guild)
         for h in reversed(guild_history):
             for seller, items in h.get("entries", {}).items():
-                if target in seller.lower():
+                seller_name = _resolve_seller_name(seller, interaction.guild)
+                if target in seller.lower() or target in seller_name.lower():
+                    display_name = seller_name
                     total = sum(float(i["amount"]) for i in items)
                     desc = ", ".join(i["desc"] for i in items)
                     matched.append(
@@ -1659,12 +1662,12 @@ async def lich_su_command(
                     )
         if not matched:
             await interaction.response.send_message(
-                f"Không tìm thấy đơn nào của `{nguoi_giao}`.",
+                f"Không tìm thấy đơn nào của `{display_name}`.",
                 ephemeral=True,
             )
             return
         embed = discord.Embed(
-            title=f"📜 Lịch Sử Đơn Của {nguoi_giao}",
+            title=f"📜 Lịch Sử Đơn Của {display_name}",
             description="\n\n".join(matched[:10]),
             color=discord.Color.purple(),
         )
