@@ -1650,15 +1650,29 @@ async def lich_su_command(
         target = nguoi_giao.strip().lower()
         matched = []
         display_name = _resolve_seller_name(nguoi_giao.strip(), interaction.guild)
+        if display_name.startswith("<@") and display_name.endswith(">"):
+            uid_m = re.match(r"^<@!?(\d+)>$", display_name)
+            if uid_m:
+                try:
+                    user = await bot.fetch_user(int(uid_m.group(1)))
+                    display_name = user.display_name
+                except Exception:
+                    pass
         for h in reversed(guild_history):
-            for seller, items in h.get("entries", {}).items():
+            entries = h.get("entries", {})
+            for seller, items in entries.items():
                 seller_name = _resolve_seller_name(seller, interaction.guild)
                 if target in seller.lower() or target in seller_name.lower():
-                    display_name = seller_name
+                    if not seller_name.startswith("<@"):
+                        display_name = seller_name
                     total = sum(float(i["amount"]) for i in items)
+                    if len(entries) == 1 and h.get("gross_total"):
+                        gross_part = float(h["gross_total"])
+                    else:
+                        gross_part = round(total / 0.9001, 2)
                     desc = ", ".join(i["desc"] for i in items)
                     matched.append(
-                        f"**{h['title']}** ({h['timestamp']}) — `{total:.2f}$`\n└ {desc}"
+                        f"**{h['title']}** ({h['timestamp']}) — `{gross_part:g}$` (`{total:g}$`)\n└ {desc}"
                     )
         if not matched:
             await interaction.response.send_message(
@@ -1680,12 +1694,14 @@ async def lich_su_command(
 
     lines = []
     for h in reversed(guild_history[-10:]):
+        gross_t = float(h.get("gross_total", 0))
+        net_t = float(h.get("net_g2g", round(gross_t * 0.9001, 2)))
         sellers_summary = []
         for seller, items in h.get("entries", {}).items():
             s_total = sum(float(i["amount"]) for i in items)
-            sellers_summary.append(f"{seller} (`{s_total:.2f}$`)")
+            sellers_summary.append(f"{seller} (`{s_total:g}$`)")
         lines.append(
-            f"**{h['title']}** ({h['timestamp']}) | Tổng: `{h['gross_total']:.2f}$`\n"
+            f"**{h['title']}** ({h['timestamp']}) — `{gross_t:g}$` (`{net_t:g}$`)\n"
             f"└ {', '.join(sellers_summary)}"
         )
 
