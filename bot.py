@@ -1576,24 +1576,59 @@ async def lich_su_cashout_command(interaction: discord.Interaction) -> None:
         return
 
     lines = []
-    for c in reversed(ch_list[-10:]):
+    total_gross_all = 0.0
+    total_net_all = 0.0
+    total_bank_all = 0
+    for idx, c in enumerate(reversed(ch_list[-10:]), start=1):
         p_gross = float(c.get("gross", 0))
         p_net = float(c.get("net", 0))
+        p_net_vnd = round(p_net * PAYPAL_USD_TO_VND_RATE)
+        p_bank_vnd = max(0, p_net_vnd - PAYPAL_BANK_FEE_VND)
+        total_gross_all += p_gross
+        total_net_all += p_net
+        total_bank_all += p_bank_vnd
+
         sellers: dict = c.get("sellers", {})
-        s_parts = []
-        if sellers and p_gross > 0:
-            for s, v in sorted(sellers.items(), key=lambda x: x[1], reverse=True):
-                s_net = round(p_net * (float(v) / p_gross), 2)
-                s_parts.append(f"{s}: `{s_net:,.2f}$`")
-        detail = f"\n└ {', '.join(s_parts)}" if s_parts else ""
-        lines.append(
-            f"**{c['timestamp']}** — Rút `{p_gross:,.2f}$` → Về PayPal: **`{p_net:,.2f}$`**{detail}"
+        active_sellers = {k: v for k, v in sellers.items() if float(v) > 0}
+        num_sellers = len(active_sellers)
+        bank_fee_each = round(PAYPAL_BANK_FEE_VND / num_sellers) if num_sellers > 0 else 0
+
+        s_lines = []
+        if active_sellers and p_gross > 0:
+            for s, v in sorted(active_sellers.items(), key=lambda x: x[1], reverse=True):
+                s_name = _resolve_seller_name(s, interaction.guild)
+                if s_name.startswith("<@") and s_name.endswith(">"):
+                    uid_m = re.match(r"^<@!?(\d+)>$", s_name)
+                    if uid_m:
+                        try:
+                            user = await bot.fetch_user(int(uid_m.group(1)))
+                            s_name = user.display_name
+                        except Exception:
+                            pass
+                s_gross = float(v)
+                s_net = round(p_net * (s_gross / p_gross), 2)
+                s_paypal_vnd = round(s_net * PAYPAL_USD_TO_VND_RATE)
+                s_bank_vnd = max(0, s_paypal_vnd - bank_fee_each)
+                s_lines.append(
+                    f"└ **{s_name}**: `{s_gross:,.2f}$` → `{s_net:,.2f}$` → **`{s_bank_vnd:,}đ`**"
+                )
+
+        header = (
+            f"**#{idx} • {c['timestamp']}**\n"
+            f"Rút G2G: `{p_gross:,.2f}$` → PayPal: `{p_net:,.2f}$` → Bank: **`{p_bank_vnd:,}đ`**"
         )
+        if s_lines:
+            lines.append(header + "\n" + "\n".join(s_lines))
+        else:
+            lines.append(header)
 
     embed = discord.Embed(
         title="💳 Lịch Sử Cashout PayPal",
         description="\n\n".join(lines),
         color=discord.Color.teal(),
+    )
+    embed.set_footer(
+        text=f"{len(ch_list)} lần rút • Tổng G2G: {total_gross_all:,.2f}$ • PayPal: {total_net_all:,.2f}$ • Bank: {total_bank_all:,}đ"
     )
     await interaction.response.send_message(embed=embed)
 
