@@ -1195,12 +1195,14 @@ def is_owner(interaction: discord.Interaction) -> bool:
     tien_tong="Tổng tiền đơn hàng chưa trừ tax (USD)",
     nguoi_nhan="Người nhận đơn (1 người: '@Bonchum' | Chia đều: '@Bonchum @marco' | Theo số lượng: '@marco 2 @Bonchum 8')",
     ghi_chu="Tên đơn hoặc ghi chú ngắn (không bắt buộc)",
+    vat="% VAT tính trên phí hoa hồng G2G (mặc định 0, ví dụ đơn có VAT 20% thì nhập 20)",
 )
 async def don_chot_command(
     interaction: discord.Interaction,
     tien_tong: float,
     nguoi_nhan: str,
     ghi_chu: str = "Đơn G2G",
+    vat: float = 0.0,
 ) -> None:
     if not is_owner(interaction):
         await interaction.response.send_message("Chỉ chủ tài khoản G2G / Admin mới có quyền chốt đơn.", ephemeral=True)
@@ -1234,8 +1236,13 @@ async def don_chot_command(
         await interaction.response.send_message("Tổng số lượng chia phải lớn hơn 0.", ephemeral=True)
         return
 
+    if vat < 0:
+        await interaction.response.send_message("Phần trăm VAT không được âm.", ephemeral=True)
+        return
+
     g2g_fee = tien_tong * 0.0999
-    net_g2g = tien_tong - g2g_fee
+    vat_fee = g2g_fee * (vat / 100.0) if vat > 0 else 0.0
+    net_g2g = tien_tong - g2g_fee - vat_fee
 
     lb = load_leaderboard()
     g_key = str(interaction.guild_id or "dm")
@@ -1272,11 +1279,13 @@ async def don_chot_command(
     )
     save_history(history[-100:])
 
+    vat_line = f" **VAT ({vat:g}% phí G2G):** `-{vat_fee:.2f}$`\n" if vat > 0 else ""
     embed = discord.Embed(
         title=f"✅ Đã Chốt Đơn: {ghi_chu}",
         description=(
             f"🧾 **Tiền tổng (chưa tax):** `{tien_tong:.2f}$`\n"
             f" **Phí G2G (9.99%):** `-{g2g_fee:.2f}$`\n"
+            f"{vat_line}"
             f" **Thực nhận sau phí:** **`{net_g2g:.2f}$`**\n\n"
             f"**Người hoàn thành:**\n" + "\n".join(detail_lines)
         ),
