@@ -31,6 +31,7 @@ PENDING_FILE = Path("pending_payout.json")
 CASHOUT_HISTORY_FILE = Path("cashout_history.json")
 BANK_PROFILES_FILE = Path("bank_profiles.json")
 STOCK_FILE = Path("stock.json")
+STOCK_PRICES_FILE = Path("stock_prices.json")
 PAYPAL_USD_TO_VND_RATE = 25268.597  # Tỷ giá quy đổi PayPal (1 USD = 25,268.597 VND)
 PAYPAL_BANK_FEE_VND = 60000         # Phí rút cố định từ PayPal về ngân hàng VN
 DEFAULT_WATCHLIST = [
@@ -1899,7 +1900,7 @@ async def trade_command(
     desc_lines.extend(
         [
             "",
-            f"📊 **Tham khảo nhanh:**",
+            f" **Tham khảo nhanh:**",
             f"• Lãi **40%**: thu tối đa `{round(max_buy_40):,}đ` / khẩu",
             f"• Lãi **50%**: thu tối đa `{round(max_buy_50):,}đ` / khẩu",
         ]
@@ -2623,6 +2624,35 @@ def save_stock(stock: dict) -> None:
     )
 
 
+def load_stock_prices() -> dict:
+    if STOCK_PRICES_FILE.exists():
+        try:
+            return json.loads(STOCK_PRICES_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_stock_prices(prices: dict) -> None:
+    STOCK_PRICES_FILE.write_text(
+        json.dumps(prices, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def format_stock_price(price_info: Optional[dict], qty: int = 1) -> str:
+    if not price_info:
+        return ""
+    price = float(price_info.get("price", 0))
+    if price <= 0:
+        return ""
+    currency = (price_info.get("currency") or "USD").upper()
+    total = price * qty
+    if currency == "VND":
+        return f"{round(total):,}đ"
+    return f"{total:,.2f}$"
+
+
 def resolve_stock_item_key(guild_stock: dict, raw_name: str) -> str:
     cleaned = re.sub(r"\s+", " ", raw_name.strip())
     lowered = cleaned.lower()
@@ -2638,6 +2668,7 @@ def build_stock_embed(
     filter_item: Optional[str] = None,
 ) -> discord.Embed:
     guild_stock: dict = load_stock().get(g_key, {})
+    guild_prices: dict = load_stock_prices().get(g_key, {})
     now_ts = int(discord.utils.utcnow().timestamp())
 
     title = "📦 Kho Hàng Hiện Có"
@@ -2646,8 +2677,8 @@ def build_stock_embed(
 
     lines: list[str] = []
     if filter_user_id:
-        lines.append(f"👤 **Người cầm:** <@{filter_user_id}>")
-    lines.append(f"🕒 **Cập nhật:** <t:{now_ts}:R>\n")
+        lines.append(f" **Người cầm:** <@{filter_user_id}>")
+    lines.append(f" **Cập nhật:** <t:{now_ts}:R>\n")
 
     matched_items = 0
     total_qty_all = 0
@@ -2658,24 +2689,32 @@ def build_stock_embed(
             continue
         holders: dict = guild_stock.get(item_name, {})
         active = {uid: int(qty) for uid, qty in holders.items() if int(qty) > 0}
+        price_info = guild_prices.get(item_name)
+        unit_str = format_stock_price(price_info, 1)
+        price_tag = f" • Đơn giá: **`{unit_str}`**" if unit_str else ""
+
         if filter_user_id:
             qty = active.get(filter_user_id, 0)
             if qty <= 0:
                 continue
             matched_items += 1
             total_qty_all += qty
-            lines.append(f"• **{item_name}**: **`{qty}`**")
+            val_str = format_stock_price(price_info, qty)
+            val_tag = f" (`≈ {val_str}`)" if val_str and qty > 1 else ""
+            lines.append(f"• **{item_name}**: **`{qty}`**{price_tag}{val_tag}")
         else:
             if not active:
                 continue
             item_total = sum(active.values())
             matched_items += 1
             total_qty_all += item_total
+            val_str = format_stock_price(price_info, item_total)
+            val_tag = f" (`≈ {val_str}`)" if val_str else ""
             parts = [
                 f"<@{uid}>: `{qty}`"
                 for uid, qty in sorted(active.items(), key=lambda x: x[1], reverse=True)
             ]
-            lines.append(f"• **{item_name}** — Tổng: **`{item_total}`**")
+            lines.append(f"• **{item_name}** — Tổng: **`{item_total}`**{price_tag}{val_tag}")
             lines.append(f"  └ " + " | ".join(parts))
 
     if matched_items == 0:
@@ -2687,7 +2726,7 @@ def build_stock_embed(
         color=discord.Color.blue(),
     )
     embed.set_footer(
-        text=f"{matched_items} loại hàng • Tổng số lượng: {total_qty_all} • /stock_them | /stock_tru | /stock_set"
+        text=f"{matched_items} loại hàng • Tổng SL: {total_qty_all} • /stock_them | /stock_gia | /stock_chung"
     )
     return embed
 
@@ -2735,6 +2774,8 @@ async def stock_item_autocomplete(
 @app_commands.describe(
     mon="Tên món hàng (tự nhập mới hoặc chọn từ gợi ý)",
     so_luong="Số lượng muốn cộng thêm (mặc định 1)",
+    gia="Giá đơn vị mỗi khẩu (tùy chọn, sẽ lưu làm giá chung của món)",
+    don_vi="Đơn vị tiền của giá (mặc định USD)",
     nguoi_dung="Người cần cộng hộ (chỉ Owner dùng được)",
 )
 @app_commands.autocomplete(mon=stock_item_autocomplete)
@@ -2742,10 +2783,15 @@ async def stock_them_command(
     interaction: discord.Interaction,
     mon: str,
     so_luong: int = 1,
+    gia: Optional[float] = None,
+    don_vi: Literal["USD", "VND"] = "USD",
     nguoi_dung: Optional[discord.Member] = None,
 ) -> None:
     if so_luong <= 0:
         await interaction.response.send_message("Số lượng phải lớn hơn 0.", ephemeral=True)
+        return
+    if gia is not None and gia < 0:
+        await interaction.response.send_message("Giá đơn vị không được âm.", ephemeral=True)
         return
     target = nguoi_dung or interaction.user
     if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
@@ -2765,12 +2811,61 @@ async def stock_them_command(
     new_qty = int(holders.get(uid, 0)) + so_luong
     holders[uid] = new_qty
     save_stock(stock)
+
+    price_note = ""
+    if gia is not None:
+        prices = load_stock_prices()
+        guild_prices = prices.setdefault(g_key, {})
+        if gia == 0:
+            guild_prices.pop(item_key, None)
+        else:
+            guild_prices[item_key] = {"price": float(gia), "currency": don_vi}
+            price_note = f" | đơn giá: **`{format_stock_price(guild_prices[item_key], 1)}`**"
+        save_stock_prices(prices)
+
     await refresh_stock_board(g_key)
 
     item_total = sum(int(v) for v in holders.values() if int(v) > 0)
     await interaction.response.send_message(
-        f"➕ {target.mention} đã thêm **`+{so_luong}`** **{item_key}** "
-        f"(đang cầm: **`{new_qty}`** | tổng kho: **`{item_total}`**)."
+        f" {target.mention} đã thêm **`+{so_luong}`** **{item_key}** "
+        f"(đang cầm: **`{new_qty}`** | tổng kho: **`{item_total}`**{price_note})."
+    )
+
+
+@bot.tree.command(name="stock_gia", description="Đặt hoặc cập nhật giá đơn vị cho từng món hàng trong kho")
+@app_commands.describe(
+    mon="Tên món hàng",
+    gia="Giá mỗi khẩu (nhập 0 để xóa giá)",
+    don_vi="Đơn vị tiền (USD hoặc VND, mặc định USD)",
+)
+@app_commands.autocomplete(mon=stock_item_autocomplete)
+async def stock_gia_command(
+    interaction: discord.Interaction,
+    mon: str,
+    gia: float,
+    don_vi: Literal["USD", "VND"] = "USD",
+) -> None:
+    if gia < 0:
+        await interaction.response.send_message("Giá không được âm.", ephemeral=True)
+        return
+    g_key = str(interaction.guild_id or "dm")
+    guild_stock = load_stock().get(g_key, {})
+    item_key = resolve_stock_item_key(guild_stock, mon)
+
+    prices = load_stock_prices()
+    guild_prices = prices.setdefault(g_key, {})
+    if gia == 0:
+        guild_prices.pop(item_key, None)
+        save_stock_prices(prices)
+        await refresh_stock_board(g_key)
+        await interaction.response.send_message(f"🗑️ Đã xóa giá đơn vị của **{item_key}**.")
+        return
+
+    guild_prices[item_key] = {"price": float(gia), "currency": don_vi}
+    save_stock_prices(prices)
+    await refresh_stock_board(g_key)
+    await interaction.response.send_message(
+        f" Đã cập nhật giá **{item_key}**: **`{format_stock_price(guild_prices[item_key], 1)}`** / khẩu."
     )
 
 
@@ -2971,16 +3066,24 @@ class StockJointView(discord.ui.View):
 
     def build_embed(self) -> discord.Embed:
         guild_stock: dict = load_stock().get(self.g_key, {})
+        guild_prices: dict = load_stock_prices().get(self.g_key, {})
         item_key = self.selected or ""
         holders: dict = guild_stock.get(item_key, {})
         active = {uid: int(q) for uid, q in holders.items() if int(q) > 0}
         total = sum(active.values())
+        price_info = guild_prices.get(item_key)
+        unit_str = format_stock_price(price_info, 1)
+        val_str = format_stock_price(price_info, total)
 
         lines = [f"📌 **Đang chọn:** **{item_key}** — Tổng kho: **`{total}`**"]
+        if unit_str:
+            lines.append(f"💰 **Đơn giá:** **`{unit_str}`** / khẩu *(tổng giá trị: `≈ {val_str}`)*")
         if active:
             lines.append("\n**Những người đang bán chung:**")
             for uid, q in sorted(active.items(), key=lambda x: x[1], reverse=True):
-                lines.append(f"• <@{uid}>: **`{q}`**")
+                u_val = format_stock_price(price_info, q)
+                u_tag = f" (`≈ {u_val}`)" if u_val else ""
+                lines.append(f"• <@{uid}>: **`{q}`**{u_tag}")
         else:
             lines.append("\n*Chưa ai giữ món này.*")
 
