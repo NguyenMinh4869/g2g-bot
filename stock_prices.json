@@ -1,0 +1,19 @@
+{
+  "1584837076925546526": {
+    "godcat": {
+      "price": 1.3,
+      "currency": "USD",
+      "desc": "kinetic + grip"
+    },
+    "bobcat IV": {
+      "price": 0.95,
+      "currency": "USD",
+      "desc": "padded stock"
+    },
+    "bobcat": {
+      "price": 0.95,
+      "currency": "USD",
+      "desc": "padde stock"
+    }
+  }
+}

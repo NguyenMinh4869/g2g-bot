@@ -51,6 +51,7 @@ WEAPON_IMAGES = {
     "tempest": ASSETS_DIR / "tempest.jpg",
     "vulcano": ASSETS_DIR / "vulcano.jpg",
     "renegade": ASSETS_DIR / "renegade.jpg",
+    "godcat": ASSETS_DIR / "bobcat.jpg",
 }
 
 CURRENCIES = ["USD", "VND"]
@@ -2666,6 +2667,7 @@ def build_stock_embed(
     g_key: str,
     filter_user_id: Optional[str] = None,
     filter_item: Optional[str] = None,
+    guild: Optional[discord.Guild] = None,
 ) -> discord.Embed:
     guild_stock: dict = load_stock().get(g_key, {})
     guild_prices: dict = load_stock_prices().get(g_key, {})
@@ -2691,7 +2693,10 @@ def build_stock_embed(
         active = {uid: int(qty) for uid, qty in holders.items() if int(qty) > 0}
         price_info = guild_prices.get(item_name)
         unit_str = format_stock_price(price_info, 1)
+        desc_str = (price_info.get("desc") or "").strip() if isinstance(price_info, dict) else ""
+        desc_tag = f" — {desc_str}" if desc_str else ""
         price_tag = f" • Đơn giá: **`{unit_str}`**" if unit_str else ""
+        icon = get_weapon_emoji(guild, item_name)
 
         if filter_user_id:
             qty = active.get(filter_user_id, 0)
@@ -2699,23 +2704,19 @@ def build_stock_embed(
                 continue
             matched_items += 1
             total_qty_all += qty
-            val_str = format_stock_price(price_info, qty)
-            val_tag = f" (`≈ {val_str}`)" if val_str and qty > 1 else ""
-            lines.append(f"• **{item_name}**: **`{qty}`**{price_tag}{val_tag}")
+            lines.append(f"{icon}**{item_name}**{desc_tag}{price_tag}\n  └ `{qty}` khẩu")
         else:
             if not active:
                 continue
             item_total = sum(active.values())
             matched_items += 1
             total_qty_all += item_total
-            val_str = format_stock_price(price_info, item_total)
-            val_tag = f" (`≈ {val_str}`)" if val_str else ""
             parts = [
                 f"<@{uid}>: `{qty}`"
                 for uid, qty in sorted(active.items(), key=lambda x: x[1], reverse=True)
             ]
-            lines.append(f"• **{item_name}** — Tổng: **`{item_total}`**{price_tag}{val_tag}")
-            lines.append(f"  └ " + " | ".join(parts))
+            lines.append(f"{icon}**{item_name}**{desc_tag}{price_tag}")
+            lines.append(f"  └ " + " | ".join(parts) + f" — **Tổng:** **`{item_total}`**")
 
     if matched_items == 0:
         lines.append("*Hiện chưa có hàng nào trong kho. Dùng `/stock_them` để nhập.*")
@@ -2746,7 +2747,8 @@ async def refresh_stock_board(g_key: str) -> None:
             channel = await bot.fetch_channel(channel_id)
         except Exception:
             return
-    embed = build_stock_embed(g_key)
+    guild = getattr(channel, "guild", None)
+    embed = build_stock_embed(g_key, guild=guild)
     try:
         msg = await channel.fetch_message(message_id)
         await msg.edit(embed=embed)
@@ -2774,6 +2776,7 @@ async def stock_item_autocomplete(
 @app_commands.describe(
     mon="Tên món hàng (tự nhập mới hoặc chọn từ gợi ý)",
     so_luong="Số lượng muốn cộng thêm (mặc định 1)",
+    mo_ta="Mô tả ngắn (tùy chọn, vd: full phụ kiện)",
     gia="Giá đơn vị mỗi khẩu (tùy chọn, sẽ lưu làm giá chung của món)",
     don_vi="Đơn vị tiền của giá (mặc định USD)",
     nguoi_dung="Người cần cộng hộ (chỉ Owner dùng được)",
@@ -2783,6 +2786,7 @@ async def stock_them_command(
     interaction: discord.Interaction,
     mon: str,
     so_luong: int = 1,
+    mo_ta: Optional[str] = None,
     gia: Optional[float] = None,
     don_vi: Literal["USD", "VND"] = "USD",
     nguoi_dung: Optional[discord.Member] = None,
@@ -2812,41 +2816,62 @@ async def stock_them_command(
     holders[uid] = new_qty
     save_stock(stock)
 
-    price_note = ""
-    if gia is not None:
+    meta_notes: list[str] = []
+    if gia is not None or mo_ta is not None:
         prices = load_stock_prices()
         guild_prices = prices.setdefault(g_key, {})
-        if gia == 0:
-            guild_prices.pop(item_key, None)
+        meta = dict(guild_prices.get(item_key) or {})
+        if gia is not None:
+            if gia == 0:
+                meta.pop("price", None)
+                meta.pop("currency", None)
+            else:
+                meta["price"] = float(gia)
+                meta["currency"] = don_vi
+                meta_notes.append(f"đơn giá: **`{format_stock_price(meta, 1)}`**")
+        if mo_ta is not None:
+            desc_clean = mo_ta.strip()
+            if not desc_clean:
+                meta.pop("desc", None)
+            else:
+                meta["desc"] = desc_clean
+                meta_notes.append(f"mô tả: *{desc_clean}*")
+        if meta:
+            guild_prices[item_key] = meta
         else:
-            guild_prices[item_key] = {"price": float(gia), "currency": don_vi}
-            price_note = f" | đơn giá: **`{format_stock_price(guild_prices[item_key], 1)}`**"
+            guild_prices.pop(item_key, None)
         save_stock_prices(prices)
 
     await refresh_stock_board(g_key)
 
     item_total = sum(int(v) for v in holders.values() if int(v) > 0)
+    extra = (" | " + " | ".join(meta_notes)) if meta_notes else ""
     await interaction.response.send_message(
         f" {target.mention} đã thêm **`+{so_luong}`** **{item_key}** "
-        f"(đang cầm: **`{new_qty}`** | tổng kho: **`{item_total}`**{price_note})."
+        f"(đang cầm: **`{new_qty}`** | tổng kho: **`{item_total}`**{extra})."
     )
 
 
-@bot.tree.command(name="stock_gia", description="Đặt hoặc cập nhật giá đơn vị cho từng món hàng trong kho")
+@bot.tree.command(name="stock_gia", description="Đặt hoặc cập nhật giá đơn vị / mô tả cho món hàng trong kho")
 @app_commands.describe(
     mon="Tên món hàng",
-    gia="Giá mỗi khẩu (nhập 0 để xóa giá)",
+    gia="Giá mỗi khẩu (nhập 0 để xóa giá, bỏ trống để giữ nguyên)",
     don_vi="Đơn vị tiền (USD hoặc VND, mặc định USD)",
+    mo_ta="Mô tả ngắn (vd: full phụ kiện; để '-' để xóa mô tả)",
 )
 @app_commands.autocomplete(mon=stock_item_autocomplete)
 async def stock_gia_command(
     interaction: discord.Interaction,
     mon: str,
-    gia: float,
+    gia: Optional[float] = None,
     don_vi: Literal["USD", "VND"] = "USD",
+    mo_ta: Optional[str] = None,
 ) -> None:
-    if gia < 0:
+    if gia is not None and gia < 0:
         await interaction.response.send_message("Giá không được âm.", ephemeral=True)
+        return
+    if gia is None and mo_ta is None:
+        await interaction.response.send_message("Nhập ít nhất `gia` hoặc `mo_ta` để cập nhật.", ephemeral=True)
         return
     g_key = str(interaction.guild_id or "dm")
     guild_stock = load_stock().get(g_key, {})
@@ -2854,18 +2879,37 @@ async def stock_gia_command(
 
     prices = load_stock_prices()
     guild_prices = prices.setdefault(g_key, {})
-    if gia == 0:
-        guild_prices.pop(item_key, None)
-        save_stock_prices(prices)
-        await refresh_stock_board(g_key)
-        await interaction.response.send_message(f"🗑️ Đã xóa giá đơn vị của **{item_key}**.")
-        return
+    meta = dict(guild_prices.get(item_key) or {})
+    updates: list[str] = []
 
-    guild_prices[item_key] = {"price": float(gia), "currency": don_vi}
+    if gia is not None:
+        if gia == 0:
+            meta.pop("price", None)
+            meta.pop("currency", None)
+            updates.append("đã xóa giá")
+        else:
+            meta["price"] = float(gia)
+            meta["currency"] = don_vi
+            updates.append(f"đơn giá: **`{format_stock_price(meta, 1)}`** / khẩu")
+
+    if mo_ta is not None:
+        desc_clean = mo_ta.strip()
+        if not desc_clean or desc_clean == "-":
+            meta.pop("desc", None)
+            updates.append("đã xóa mô tả")
+        else:
+            meta["desc"] = desc_clean
+            updates.append(f"mô tả: *{desc_clean}*")
+
+    if meta:
+        guild_prices[item_key] = meta
+    else:
+        guild_prices.pop(item_key, None)
+
     save_stock_prices(prices)
     await refresh_stock_board(g_key)
     await interaction.response.send_message(
-        f" Đã cập nhật giá **{item_key}**: **`{format_stock_price(guild_prices[item_key], 1)}`** / khẩu."
+        f" Đã cập nhật **{item_key}**: " + " | ".join(updates) + "."
     )
 
 
@@ -2988,6 +3032,7 @@ async def stock_xem_command(
         g_key,
         filter_user_id=str(nguoi_dung.id) if nguoi_dung else None,
         filter_item=mon,
+        guild=interaction.guild,
     )
     await interaction.response.send_message(embed=embed)
 
@@ -2999,7 +3044,7 @@ async def stock_start_command(interaction: discord.Interaction) -> None:
         return
     await interaction.response.defer(ephemeral=True)
     g_key = str(interaction.guild_id or "dm")
-    embed = build_stock_embed(g_key)
+    embed = build_stock_embed(g_key, guild=interaction.guild)
     msg = await interaction.channel.send(embed=embed)
     boards = load_bxh_board()
     boards[f"{g_key}_stock"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
@@ -3062,9 +3107,9 @@ class StockJointView(discord.ui.View):
     async def on_select(self, interaction: discord.Interaction) -> None:
         self.selected = self.select.values[0]
         self._sync_defaults()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(embed=self.build_embed(interaction.guild), view=self)
 
-    def build_embed(self) -> discord.Embed:
+    def build_embed(self, guild: Optional[discord.Guild] = None) -> discord.Embed:
         guild_stock: dict = load_stock().get(self.g_key, {})
         guild_prices: dict = load_stock_prices().get(self.g_key, {})
         item_key = self.selected or ""
@@ -3073,25 +3118,24 @@ class StockJointView(discord.ui.View):
         total = sum(active.values())
         price_info = guild_prices.get(item_key)
         unit_str = format_stock_price(price_info, 1)
-        val_str = format_stock_price(price_info, total)
+        desc_str = (price_info.get("desc") or "").strip() if isinstance(price_info, dict) else ""
+        desc_tag = f" — {desc_str}" if desc_str else ""
+        price_tag = f" • Đơn giá: **`{unit_str}`**" if unit_str else ""
+        icon = get_weapon_emoji(guild, item_key)
 
-        lines = [f"📌 **Đang chọn:** **{item_key}** — Tổng kho: **`{total}`**"]
-        if unit_str:
-            lines.append(f"💰 **Đơn giá:** **`{unit_str}`** / khẩu *(tổng giá trị: `≈ {val_str}`)*")
-        if active:
-            lines.append("\n**Những người đang bán chung:**")
-            for uid, q in sorted(active.items(), key=lambda x: x[1], reverse=True):
-                u_val = format_stock_price(price_info, q)
-                u_tag = f" (`≈ {u_val}`)" if u_val else ""
-                lines.append(f"• <@{uid}>: **`{q}`**{u_tag}")
-        else:
-            lines.append("\n*Chưa ai giữ món này.*")
+        lines = [f"{icon}**{item_key}**{desc_tag}{price_tag}"]
+        if not active:
+            lines.append("└ *Chưa ai giữ món này.*")
 
         embed = discord.Embed(
             title="🤝 Bán Chung Hàng Trong Kho",
             description="\n".join(lines),
             color=discord.Color.teal(),
         )
+        if active:
+            for uid, q in sorted(active.items(), key=lambda x: x[1], reverse=True):
+                embed.add_field(name="\u200b", value=f"<@{uid}>: **`{q}`**", inline=True)
+            embed.add_field(name="\u200b", value=f"**Tổng:** **`{total}`**", inline=True)
         embed.set_footer(text="Chọn món ở menu trên rồi bấm nút để cộng/trừ vào phần của bạn")
         return embed
 
@@ -3115,7 +3159,7 @@ class StockJointView(discord.ui.View):
 
         save_stock(stock)
         await refresh_stock_board(self.g_key)
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(embed=self.build_embed(interaction.guild), view=self)
 
     @discord.ui.button(label="+1", style=discord.ButtonStyle.success, row=1)
     async def add_one_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -3138,29 +3182,53 @@ class StockJointView(discord.ui.View):
             await interaction.response.send_modal(StockQtyModal(self.g_key, self.selected, "sub", self))
 
 
-@bot.tree.command(name="stock_chung", description="Chọn nhanh món có sẵn trong kho để bán chung với bạn bè (không cần gõ lại tên)")
-@app_commands.describe(mon="Món muốn chọn sẵn (không bắt buộc)")
+@bot.tree.command(name="stock_chung", description="Cộng thêm số lượng và người bán chung vào món hàng có sẵn trong kho")
+@app_commands.describe(
+    mon="Chọn món hàng đã có trong kho (tự gợi ý)",
+    so_luong="Số lượng muốn cộng thêm (mặc định 1)",
+    nguoi_dung="Người bán chung (bỏ trống để cộng cho chính bạn)",
+)
 @app_commands.autocomplete(mon=stock_item_autocomplete)
 async def stock_chung_command(
     interaction: discord.Interaction,
-    mon: Optional[str] = None,
+    mon: str,
+    so_luong: int = 1,
+    nguoi_dung: Optional[discord.Member] = None,
 ) -> None:
+    if so_luong <= 0:
+        await interaction.response.send_message("Số lượng phải lớn hơn 0.", ephemeral=True)
+        return
+
     g_key = str(interaction.guild_id or "dm")
-    guild_stock: dict = load_stock().get(g_key, {})
-    items = sorted(guild_stock.keys(), key=lambda x: x.lower())
-    if not items:
+    stock = load_stock()
+    guild_stock: dict = stock.get(g_key, {})
+    item_key = resolve_stock_item_key(guild_stock, mon)
+    if item_key not in guild_stock:
         await interaction.response.send_message(
-            "Kho đang trống. Dùng `/stock_them` để tạo món đầu tiên trước nhé.",
+            f"Chưa có món **{item_key}** trong kho. Dùng `/stock_them` để tạo món trước nhé.",
             ephemeral=True,
         )
         return
 
-    selected = resolve_stock_item_key(guild_stock, mon) if mon else items[0]
-    if selected not in items:
-        selected = items[0]
+    target = nguoi_dung or interaction.user
+    holders = guild_stock[item_key]
+    uid = str(target.id)
+    new_qty = int(holders.get(uid, 0)) + so_luong
+    holders[uid] = new_qty
+    save_stock(stock)
+    await refresh_stock_board(g_key)
 
-    view = StockJointView(g_key=g_key, items=items, selected=selected)
-    await interaction.response.send_message(embed=view.build_embed(), view=view)
+    active = {u: int(q) for u, q in holders.items() if int(q) > 0}
+    item_total = sum(active.values())
+    parts = [
+        f"<@{u}>: `{q}`"
+        for u, q in sorted(active.items(), key=lambda x: x[1], reverse=True)
+    ]
+    icon = get_weapon_emoji(interaction.guild, item_key)
+    await interaction.response.send_message(
+        f"🤝 {target.mention} đã thêm **`+{so_luong}`** {icon}**{item_key}**\n"
+        f"└ " + " | ".join(parts) + f" — **Tổng:** **`{item_total}`**"
+    )
 
 
 def main() -> None:
