@@ -30,6 +30,7 @@ HISTORY_FILE = Path("order_history.json")
 PENDING_FILE = Path("pending_payout.json")
 CASHOUT_HISTORY_FILE = Path("cashout_history.json")
 BANK_PROFILES_FILE = Path("bank_profiles.json")
+STOCK_FILE = Path("stock.json")
 PAYPAL_USD_TO_VND_RATE = 25268.597  # Tỷ giá quy đổi PayPal (1 USD = 25,268.597 VND)
 PAYPAL_BANK_FEE_VND = 60000         # Phí rút cố định từ PayPal về ngân hàng VN
 DEFAULT_WATCHLIST = [
@@ -2604,6 +2605,459 @@ async def tra_tien_command(
         await interaction.followup.send(embed=embed, file=qr_file, view=view, ephemeral=True)
     else:
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
+def load_stock() -> dict:
+    if STOCK_FILE.exists():
+        try:
+            return json.loads(STOCK_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_stock(stock: dict) -> None:
+    STOCK_FILE.write_text(
+        json.dumps(stock, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def resolve_stock_item_key(guild_stock: dict, raw_name: str) -> str:
+    cleaned = re.sub(r"\s+", " ", raw_name.strip())
+    lowered = cleaned.lower()
+    for existing in guild_stock.keys():
+        if existing.lower() == lowered:
+            return existing
+    return cleaned
+
+
+def build_stock_embed(
+    g_key: str,
+    filter_user_id: Optional[str] = None,
+    filter_item: Optional[str] = None,
+) -> discord.Embed:
+    guild_stock: dict = load_stock().get(g_key, {})
+    now_ts = int(discord.utils.utcnow().timestamp())
+
+    title = "📦 Kho Hàng Hiện Có"
+    if filter_user_id:
+        title = "📦 Kho Hàng Cá Nhân"
+
+    lines: list[str] = []
+    if filter_user_id:
+        lines.append(f"👤 **Người cầm:** <@{filter_user_id}>")
+    lines.append(f"🕒 **Cập nhật:** <t:{now_ts}:R>\n")
+
+    matched_items = 0
+    total_qty_all = 0
+    filter_item_lower = filter_item.strip().lower() if filter_item else None
+
+    for item_name in sorted(guild_stock.keys(), key=lambda x: x.lower()):
+        if filter_item_lower and filter_item_lower not in item_name.lower():
+            continue
+        holders: dict = guild_stock.get(item_name, {})
+        active = {uid: int(qty) for uid, qty in holders.items() if int(qty) > 0}
+        if filter_user_id:
+            qty = active.get(filter_user_id, 0)
+            if qty <= 0:
+                continue
+            matched_items += 1
+            total_qty_all += qty
+            lines.append(f"• **{item_name}**: **`{qty}`**")
+        else:
+            if not active:
+                continue
+            item_total = sum(active.values())
+            matched_items += 1
+            total_qty_all += item_total
+            parts = [
+                f"<@{uid}>: `{qty}`"
+                for uid, qty in sorted(active.items(), key=lambda x: x[1], reverse=True)
+            ]
+            lines.append(f"• **{item_name}** — Tổng: **`{item_total}`**")
+            lines.append(f"  └ " + " | ".join(parts))
+
+    if matched_items == 0:
+        lines.append("*Hiện chưa có hàng nào trong kho. Dùng `/stock_them` để nhập.*")
+
+    embed = discord.Embed(
+        title=title,
+        description="\n".join(lines),
+        color=discord.Color.blue(),
+    )
+    embed.set_footer(
+        text=f"{matched_items} loại hàng • Tổng số lượng: {total_qty_all} • /stock_them | /stock_tru | /stock_set"
+    )
+    return embed
+
+
+async def refresh_stock_board(g_key: str) -> None:
+    boards = load_bxh_board()
+    info = boards.get(f"{g_key}_stock")
+    if not info:
+        return
+    channel_id = info.get("channel_id")
+    message_id = info.get("message_id")
+    if not channel_id or not message_id:
+        return
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except Exception:
+            return
+    embed = build_stock_embed(g_key)
+    try:
+        msg = await channel.fetch_message(message_id)
+        await msg.edit(embed=embed)
+    except Exception:
+        pass
+
+
+async def stock_item_autocomplete(
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    g_key = str(interaction.guild_id or "dm")
+    guild_stock: dict = load_stock().get(g_key, {})
+    cur = current.strip().lower()
+    choices: list[app_commands.Choice[str]] = []
+    for name in sorted(guild_stock.keys(), key=lambda x: x.lower()):
+        if not cur or cur in name.lower():
+            choices.append(app_commands.Choice(name=name[:100], value=name[:100]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(name="stock_them", description="Thêm hàng vào kho của bạn (tên món tự nhập tự do)")
+@app_commands.describe(
+    mon="Tên món hàng (tự nhập mới hoặc chọn từ gợi ý)",
+    so_luong="Số lượng muốn cộng thêm (mặc định 1)",
+    nguoi_dung="Người cần cộng hộ (chỉ Owner dùng được)",
+)
+@app_commands.autocomplete(mon=stock_item_autocomplete)
+async def stock_them_command(
+    interaction: discord.Interaction,
+    mon: str,
+    so_luong: int = 1,
+    nguoi_dung: Optional[discord.Member] = None,
+) -> None:
+    if so_luong <= 0:
+        await interaction.response.send_message("Số lượng phải lớn hơn 0.", ephemeral=True)
+        return
+    target = nguoi_dung or interaction.user
+    if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền nhập hộ người khác.", ephemeral=True)
+        return
+
+    g_key = str(interaction.guild_id or "dm")
+    stock = load_stock()
+    guild_stock = stock.setdefault(g_key, {})
+    item_key = resolve_stock_item_key(guild_stock, mon)
+    if not item_key:
+        await interaction.response.send_message("Tên món hàng không hợp lệ.", ephemeral=True)
+        return
+
+    holders = guild_stock.setdefault(item_key, {})
+    uid = str(target.id)
+    new_qty = int(holders.get(uid, 0)) + so_luong
+    holders[uid] = new_qty
+    save_stock(stock)
+    await refresh_stock_board(g_key)
+
+    item_total = sum(int(v) for v in holders.values() if int(v) > 0)
+    await interaction.response.send_message(
+        f"➕ {target.mention} đã thêm **`+{so_luong}`** **{item_key}** "
+        f"(đang cầm: **`{new_qty}`** | tổng kho: **`{item_total}`**)."
+    )
+
+
+@bot.tree.command(name="stock_tru", description="Trừ hàng khỏi kho của bạn khi đã giao đơn")
+@app_commands.describe(
+    mon="Tên món hàng cần trừ",
+    so_luong="Số lượng muốn trừ (mặc định 1)",
+    nguoi_dung="Người cần trừ hộ (chỉ Owner dùng được)",
+)
+@app_commands.autocomplete(mon=stock_item_autocomplete)
+async def stock_tru_command(
+    interaction: discord.Interaction,
+    mon: str,
+    so_luong: int = 1,
+    nguoi_dung: Optional[discord.Member] = None,
+) -> None:
+    if so_luong <= 0:
+        await interaction.response.send_message("Số lượng phải lớn hơn 0.", ephemeral=True)
+        return
+    target = nguoi_dung or interaction.user
+    if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền trừ hộ người khác.", ephemeral=True)
+        return
+
+    g_key = str(interaction.guild_id or "dm")
+    stock = load_stock()
+    guild_stock = stock.get(g_key, {})
+    item_key = resolve_stock_item_key(guild_stock, mon)
+    if item_key not in guild_stock:
+        await interaction.response.send_message(f"Chưa có món **{item_key}** trong kho.", ephemeral=True)
+        return
+
+    holders = guild_stock[item_key]
+    uid = str(target.id)
+    old_qty = int(holders.get(uid, 0))
+    if old_qty <= 0:
+        await interaction.response.send_message(f"{target.mention} không có **{item_key}** để trừ.", ephemeral=True)
+        return
+
+    new_qty = max(0, old_qty - so_luong)
+    if new_qty == 0:
+        holders.pop(uid, None)
+    else:
+        holders[uid] = new_qty
+
+    item_total = sum(int(v) for v in holders.values() if int(v) > 0)
+    if item_total == 0:
+        guild_stock.pop(item_key, None)
+
+    save_stock(stock)
+    await refresh_stock_board(g_key)
+
+    await interaction.response.send_message(
+        f"➖ {target.mention} đã trừ **`-{so_luong}`** **{item_key}** "
+        f"(còn lại: **`{new_qty}`** | tổng kho: **`{item_total}`**)."
+    )
+
+
+@bot.tree.command(name="stock_set", description="Chỉnh lại đúng số lượng thực tế đang cầm (nhập 0 để xóa món)")
+@app_commands.describe(
+    mon="Tên món hàng",
+    so_luong="Số lượng thực tế đang cầm (>= 0)",
+    nguoi_dung="Người cần chỉnh hộ (chỉ Owner dùng được)",
+)
+@app_commands.autocomplete(mon=stock_item_autocomplete)
+async def stock_set_command(
+    interaction: discord.Interaction,
+    mon: str,
+    so_luong: int,
+    nguoi_dung: Optional[discord.Member] = None,
+) -> None:
+    if so_luong < 0:
+        await interaction.response.send_message("Số lượng không được âm.", ephemeral=True)
+        return
+    target = nguoi_dung or interaction.user
+    if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền chỉnh hộ người khác.", ephemeral=True)
+        return
+
+    g_key = str(interaction.guild_id or "dm")
+    stock = load_stock()
+    guild_stock = stock.setdefault(g_key, {})
+    item_key = resolve_stock_item_key(guild_stock, mon)
+    if not item_key:
+        await interaction.response.send_message("Tên món hàng không hợp lệ.", ephemeral=True)
+        return
+
+    holders = guild_stock.setdefault(item_key, {})
+    uid = str(target.id)
+    if so_luong == 0:
+        holders.pop(uid, None)
+    else:
+        holders[uid] = so_luong
+
+    item_total = sum(int(v) for v in holders.values() if int(v) > 0)
+    if item_total == 0:
+        guild_stock.pop(item_key, None)
+
+    save_stock(stock)
+    await refresh_stock_board(g_key)
+
+    await interaction.response.send_message(
+        f"✏️ Đã đặt lại **{item_key}** của {target.mention} = **`{so_luong}`** (tổng kho: **`{item_total}`**)."
+    )
+
+
+@bot.tree.command(name="stock_xem", description="Xem toàn bộ kho hàng hoặc lọc theo người / tên món")
+@app_commands.describe(
+    nguoi_dung="Chỉ xem hàng của 1 người (không bắt buộc)",
+    mon="Lọc theo tên món (không bắt buộc)",
+)
+@app_commands.autocomplete(mon=stock_item_autocomplete)
+async def stock_xem_command(
+    interaction: discord.Interaction,
+    nguoi_dung: Optional[discord.Member] = None,
+    mon: Optional[str] = None,
+) -> None:
+    g_key = str(interaction.guild_id or "dm")
+    embed = build_stock_embed(
+        g_key,
+        filter_user_id=str(nguoi_dung.id) if nguoi_dung else None,
+        filter_item=mon,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="stock_start", description="Ghim bảng Kho Hàng Hiện Có tự động cập nhật tại kênh này")
+async def stock_start_command(interaction: discord.Interaction) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền ghim bảng stock.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    g_key = str(interaction.guild_id or "dm")
+    embed = build_stock_embed(g_key)
+    msg = await interaction.channel.send(embed=embed)
+    boards = load_bxh_board()
+    boards[f"{g_key}_stock"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
+    save_bxh_board(boards)
+    await interaction.followup.send("Đã ghim bảng **Kho Hàng Hiện Có** tại kênh này.", ephemeral=True)
+
+
+class StockQtyModal(discord.ui.Modal):
+    def __init__(self, g_key: str, item_key: str, mode: Literal["add", "sub"], view: "StockJointView") -> None:
+        title = f"{'Thêm' if mode == 'add' else 'Trừ'} {item_key}"
+        super().__init__(title=title[:45])
+        self.g_key = g_key
+        self.item_key = item_key
+        self.mode = mode
+        self.parent_view = view
+        self.qty_input = discord.ui.TextInput(
+            label="Số lượng",
+            placeholder="Nhập số nguyên dương (vd: 5)",
+            default="1",
+            max_length=6,
+        )
+        self.add_item(self.qty_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = str(self.qty_input.value).strip()
+        try:
+            qty = int(raw)
+        except ValueError:
+            await interaction.response.send_message("Số lượng phải là số nguyên.", ephemeral=True)
+            return
+        if qty <= 0:
+            await interaction.response.send_message("Số lượng phải lớn hơn 0.", ephemeral=True)
+            return
+        await self.parent_view.apply_change(interaction, self.item_key, qty if self.mode == "add" else -qty)
+
+
+class StockJointView(discord.ui.View):
+    def __init__(self, g_key: str, items: list[str], selected: Optional[str] = None) -> None:
+        super().__init__(timeout=300)
+        self.g_key = g_key
+        self.items = items[:25]
+        self.selected = selected or (self.items[0] if self.items else None)
+
+        options = [
+            discord.SelectOption(label=name[:100], value=name[:100], default=(name == self.selected))
+            for name in self.items
+        ]
+        self.select = discord.ui.Select(
+            placeholder="Chọn món hàng muốn bán chung...",
+            options=options,
+            row=0,
+        )
+        self.select.callback = self.on_select
+        self.add_item(self.select)
+
+    def _sync_defaults(self) -> None:
+        for opt in self.select.options:
+            opt.default = (opt.value == self.selected)
+
+    async def on_select(self, interaction: discord.Interaction) -> None:
+        self.selected = self.select.values[0]
+        self._sync_defaults()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    def build_embed(self) -> discord.Embed:
+        guild_stock: dict = load_stock().get(self.g_key, {})
+        item_key = self.selected or ""
+        holders: dict = guild_stock.get(item_key, {})
+        active = {uid: int(q) for uid, q in holders.items() if int(q) > 0}
+        total = sum(active.values())
+
+        lines = [f"📌 **Đang chọn:** **{item_key}** — Tổng kho: **`{total}`**"]
+        if active:
+            lines.append("\n**Những người đang bán chung:**")
+            for uid, q in sorted(active.items(), key=lambda x: x[1], reverse=True):
+                lines.append(f"• <@{uid}>: **`{q}`**")
+        else:
+            lines.append("\n*Chưa ai giữ món này.*")
+
+        embed = discord.Embed(
+            title="🤝 Bán Chung Hàng Trong Kho",
+            description="\n".join(lines),
+            color=discord.Color.teal(),
+        )
+        embed.set_footer(text="Chọn món ở menu trên rồi bấm nút để cộng/trừ vào phần của bạn")
+        return embed
+
+    async def apply_change(self, interaction: discord.Interaction, item_key: str, delta: int) -> None:
+        stock = load_stock()
+        guild_stock = stock.setdefault(self.g_key, {})
+        resolved = resolve_stock_item_key(guild_stock, item_key)
+        holders = guild_stock.setdefault(resolved, {})
+        uid = str(interaction.user.id)
+        old_qty = int(holders.get(uid, 0))
+        new_qty = max(0, old_qty + delta)
+
+        if new_qty == 0:
+            holders.pop(uid, None)
+        else:
+            holders[uid] = new_qty
+
+        item_total = sum(int(v) for v in holders.values() if int(v) > 0)
+        if item_total == 0:
+            guild_stock.pop(resolved, None)
+
+        save_stock(stock)
+        await refresh_stock_board(self.g_key)
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="+1", style=discord.ButtonStyle.success, row=1)
+    async def add_one_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.selected:
+            await self.apply_change(interaction, self.selected, 1)
+
+    @discord.ui.button(label="-1", style=discord.ButtonStyle.danger, row=1)
+    async def sub_one_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.selected:
+            await self.apply_change(interaction, self.selected, -1)
+
+    @discord.ui.button(label="+ Thêm SL", style=discord.ButtonStyle.primary, row=1)
+    async def add_many_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.selected:
+            await interaction.response.send_modal(StockQtyModal(self.g_key, self.selected, "add", self))
+
+    @discord.ui.button(label="- Trừ SL", style=discord.ButtonStyle.secondary, row=1)
+    async def sub_many_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.selected:
+            await interaction.response.send_modal(StockQtyModal(self.g_key, self.selected, "sub", self))
+
+
+@bot.tree.command(name="stock_chung", description="Chọn nhanh món có sẵn trong kho để bán chung với bạn bè (không cần gõ lại tên)")
+@app_commands.describe(mon="Món muốn chọn sẵn (không bắt buộc)")
+@app_commands.autocomplete(mon=stock_item_autocomplete)
+async def stock_chung_command(
+    interaction: discord.Interaction,
+    mon: Optional[str] = None,
+) -> None:
+    g_key = str(interaction.guild_id or "dm")
+    guild_stock: dict = load_stock().get(g_key, {})
+    items = sorted(guild_stock.keys(), key=lambda x: x.lower())
+    if not items:
+        await interaction.response.send_message(
+            "Kho đang trống. Dùng `/stock_them` để tạo món đầu tiên trước nhé.",
+            ephemeral=True,
+        )
+        return
+
+    selected = resolve_stock_item_key(guild_stock, mon) if mon else items[0]
+    if selected not in items:
+        selected = items[0]
+
+    view = StockJointView(g_key=g_key, items=items, selected=selected)
+    await interaction.response.send_message(embed=view.build_embed(), view=view)
 
 
 def main() -> None:
