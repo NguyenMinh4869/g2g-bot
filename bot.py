@@ -3044,6 +3044,8 @@ async def stock_them_command(
         await interaction.response.send_message("Tên món hàng không hợp lệ.", ephemeral=True)
         return
 
+    await interaction.response.defer()
+
     holders = guild_stock.setdefault(item_key, {})
     uid = str(target.id)
     new_qty = int(holders.get(uid, 0)) + so_luong
@@ -3081,7 +3083,7 @@ async def stock_them_command(
 
     item_total = sum(int(v) for v in holders.values() if int(v) > 0)
     extra = (" | " + " | ".join(meta_notes)) if meta_notes else ""
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f" {target.mention} đã thêm **`+{so_luong}`** **{item_key}** "
         f"(đang cầm: **`{new_qty}`** | tổng kho: **`{item_total}`**{extra})."
     )
@@ -3141,9 +3143,10 @@ async def stock_gia_command(
     else:
         guild_prices.pop(item_key, None)
 
+    await interaction.response.defer()
     save_stock_prices(prices)
     await refresh_stock_board(g_key)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f" Đã cập nhật **{item_key}**: " + " | ".join(updates) + "."
     )
 
@@ -3194,10 +3197,11 @@ async def stock_tru_command(
     if item_total == 0:
         guild_stock.pop(item_key, None)
 
+    await interaction.response.defer()
     save_stock(stock)
     await refresh_stock_board(g_key)
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"➖ {target.mention} đã trừ **`-{so_luong}`** **{item_key}** "
         f"(còn lại: **`{new_qty}`** | tổng kho: **`{item_total}`**)."
     )
@@ -3243,10 +3247,11 @@ async def stock_set_command(
     if item_total == 0:
         guild_stock.pop(item_key, None)
 
+    await interaction.response.defer()
     save_stock(stock)
     await refresh_stock_board(g_key)
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✏️ Đã đặt lại **{item_key}** của {target.mention} = **`{so_luong}`** (tổng kho: **`{item_total}`**)."
     )
 
@@ -3460,6 +3465,7 @@ async def stock_chung_command(
         )
         return
 
+    await interaction.response.defer()
     target = nguoi_dung or interaction.user
     holders = guild_stock[item_key]
     uid = str(target.id)
@@ -3475,7 +3481,7 @@ async def stock_chung_command(
         for u, q in sorted(active.items(), key=lambda x: x[1], reverse=True)
     ]
     icon = get_weapon_emoji(interaction.guild, item_key)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"🤝 {target.mention} đã thêm **`+{so_luong}`** {icon}**{item_key}**\n"
         f"└ " + " | ".join(parts) + f" — **Tổng:** **`{item_total}`**"
     )
