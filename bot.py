@@ -2894,7 +2894,7 @@ def build_stock_embed(
 
     title = "📦 Kho Hàng Hiện Có"
     if filter_user_id:
-        title = "📦 Kho Hàng Cá Nhân"
+        title = " Kho Hàng Cá Nhân"
 
     lines: list[str] = []
     if filter_user_id:
@@ -2923,7 +2923,7 @@ def build_stock_embed(
                 continue
             matched_items += 1
             total_qty_all += qty
-            lines.append(f"{icon}**{item_name}**{desc_tag}{price_tag}\n  └ `{qty}` khẩu")
+            lines.append(f"**{matched_items}.** {icon}**{item_name}**{desc_tag}{price_tag}\n└ `{qty}`")
         else:
             if not active:
                 continue
@@ -2934,15 +2934,17 @@ def build_stock_embed(
                 f"<@{uid}>: `{qty}`"
                 for uid, qty in sorted(active.items(), key=lambda x: x[1], reverse=True)
             ]
-            lines.append(f"{icon}**{item_name}**{desc_tag}{price_tag}")
-            lines.append(f"  └ " + " | ".join(parts) + f" — **Tổng:** **`{item_total}`**")
+            lines.append(
+                f"**{matched_items}.** {icon}**{item_name}**{desc_tag}{price_tag}\n"
+                f"└ " + " | ".join(parts) + f" — **Tổng:** **`{item_total}`**"
+            )
 
     if matched_items == 0:
         lines.append("*Hiện chưa có hàng nào trong kho. Dùng `/stock_them` để nhập.*")
 
     embed = discord.Embed(
         title=title,
-        description="\n".join(lines),
+        description="\n\n".join(lines[:1] + ["\n\n".join(lines[1:])]) if len(lines) > 1 else "\n".join(lines),
         color=discord.Color.blue(),
     )
     bg_path = get_stock_bg_path()
