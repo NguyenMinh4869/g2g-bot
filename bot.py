@@ -2654,6 +2654,14 @@ def format_stock_price(price_info: Optional[dict], qty: int = 1) -> str:
     return f"{total:,.2f}$"
 
 
+def get_stock_bg_path() -> Optional[Path]:
+    for name in ("stock_bg.gif", "stock_bg.png", "stock_bg.jpg"):
+        p = ASSETS_DIR / name
+        if p.exists():
+            return p
+    return None
+
+
 def resolve_stock_item_key(guild_stock: dict, raw_name: str) -> str:
     cleaned = re.sub(r"\s+", " ", raw_name.strip())
     lowered = cleaned.lower()
@@ -2726,6 +2734,9 @@ def build_stock_embed(
         description="\n".join(lines),
         color=discord.Color.blue(),
     )
+    bg_path = get_stock_bg_path()
+    if bg_path is not None:
+        embed.set_image(url=f"attachment://{bg_path.name}")
     embed.set_footer(
         text=f"{matched_items} loại hàng • Tổng SL: {total_qty_all} • /stock_them | /stock_gia | /stock_chung"
     )
@@ -2749,9 +2760,13 @@ async def refresh_stock_board(g_key: str) -> None:
             return
     guild = getattr(channel, "guild", None)
     embed = build_stock_embed(g_key, guild=guild)
+    bg_path = get_stock_bg_path()
     try:
         msg = await channel.fetch_message(message_id)
-        await msg.edit(embed=embed)
+        if bg_path is not None:
+            await msg.edit(embed=embed, attachments=[discord.File(bg_path, filename=bg_path.name)])
+        else:
+            await msg.edit(embed=embed)
     except Exception:
         pass
 
@@ -3034,7 +3049,11 @@ async def stock_xem_command(
         filter_item=mon,
         guild=interaction.guild,
     )
-    await interaction.response.send_message(embed=embed)
+    bg_path = get_stock_bg_path()
+    if bg_path is not None:
+        await interaction.response.send_message(embed=embed, file=discord.File(bg_path, filename=bg_path.name))
+    else:
+        await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(name="stock_start", description="Ghim bảng Kho Hàng Hiện Có tự động cập nhật tại kênh này")
@@ -3045,7 +3064,11 @@ async def stock_start_command(interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True)
     g_key = str(interaction.guild_id or "dm")
     embed = build_stock_embed(g_key, guild=interaction.guild)
-    msg = await interaction.channel.send(embed=embed)
+    bg_path = get_stock_bg_path()
+    if bg_path is not None:
+        msg = await interaction.channel.send(embed=embed, file=discord.File(bg_path, filename=bg_path.name))
+    else:
+        msg = await interaction.channel.send(embed=embed)
     boards = load_bxh_board()
     boards[f"{g_key}_stock"] = {"channel_id": interaction.channel_id, "message_id": msg.id}
     save_bxh_board(boards)
