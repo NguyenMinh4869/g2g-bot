@@ -1,6 +1,7 @@
 import asyncio
 import ast
 import base64
+import difflib
 import io
 import json
 import operator
@@ -120,9 +121,23 @@ def iter_icon_files() -> dict[str, Path]:
 
 def get_weapon_emoji(guild: Optional[discord.Guild], text: str) -> str:
     lowered = text.lower()
-    # Ưu tiên Application Emoji (tự động đồng bộ, dùng được ở mọi server)
+    norm_text = re.sub(r"[^a-z0-9]+", " ", lowered).strip()
+    # Ưu tiên Application Emoji khớp cụ thể nhất (dài nhất trước)
+    best_match = ""
+    best_len = 0
     for name, emoji_str in bot.weapon_emojis.items():
-        if name in lowered:
+        if name in lowered and len(name) > best_len:
+            best_match = emoji_str
+            best_len = len(name)
+    if best_match:
+        return f"{best_match} "
+    # Kiểm tra khớp kèm bậc số La Mã (vd: 'Silencer III' -> 'silencer_03')
+    roman_to_num = {"i": "01", "ii": "02", "iii": "03", "iv": "04", "v": "05"}
+    tokens = norm_text.split()
+    converted = [roman_to_num.get(t, t.zfill(2) if t.isdigit() and len(t) == 1 else t) for t in tokens]
+    for name, emoji_str in bot.weapon_emojis.items():
+        n_tokens = set(name.split("_"))
+        if len(converted) >= 2 and all(any(t == nt or (len(t) >= 4 and difflib.SequenceMatcher(None, t, nt).ratio() >= 0.8) for nt in n_tokens) for t in converted):
             return f"{emoji_str} "
     # Fallback về custom emoji trong server nếu có
     if guild:
@@ -360,7 +375,19 @@ ARC_ASSETS_BASE_URL = "https://teralix42.github.io/ArcRaidersAssets/"
 ITEM_IMAGE_CACHE: dict[str, str] = {}
 
 
+ARC_GITHUB_TREE_URL = "https://api.github.com/repos/Teralix42/ArcRaidersAssets/git/trees/main?recursive=1"
+ARC_GITHUB_RAW_BASE = "https://raw.githubusercontent.com/Teralix42/ArcRaidersAssets/main/"
+
+
+def _humanize_asset_stem(stem: str) -> str:
+    s = re.sub(r"^(T_UI_Icon_|T_Icon_|UI_Icon_|Icon_)", "", stem, flags=re.I)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"[_\-]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
 async def load_arc_raiders_images(session: aiohttp.ClientSession) -> None:
+    # 1) Nạp từ trang web GitHub Pages (tên chuẩn hiển thị)
     for page_url in ARC_ASSETS_PAGES:
         try:
             async with session.get(page_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
@@ -375,22 +402,102 @@ async def load_arc_raiders_images(session: aiohttp.ClientSession) -> None:
             clean_src = src[3:] if src.startswith("../") else src.lstrip("./")
             ITEM_IMAGE_CACHE[name.strip().lower()] = f"{ARC_ASSETS_BASE_URL}{clean_src}"
 
+    # 2) Nạp thêm toàn bộ ~799 PNG trong Images/Items/ từ GitHub repo tree API
+    try:
+        async with session.get(
+            ARC_GITHUB_TREE_URL,
+            headers={"User-Agent": "G2GBot/1.0"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status == 200:
+                tree_data = await resp.json()
+                added = 0
+                for entry in tree_data.get("tree", []) or []:
+                    path = entry.get("path", "")
+                    if not path.startswith("Images/Items/") or not path.lower().endswith(".png"):
+                        continue
+                    stem = Path(path).stem
+                    key = _humanize_asset_stem(stem)
+                    if not key or key in ITEM_IMAGE_CACHE:
+                        continue
+                    ITEM_IMAGE_CACHE[key] = f"{ARC_GITHUB_RAW_BASE}{quote(path, safe='/')}"
+                    added += 1
+                print(f"[Assets] Đã nạp {len(ITEM_IMAGE_CACHE)} icon từ ArcRaidersAssets (+{added} từ GitHub Images/Items).")
+    except Exception as exc:
+        print(f"[Assets] Lỗi nạp GitHub tree: {exc}")
+
+
+_TIER_TOKEN_MAP = {
+    "i": "01", "1": "01", "01": "01",
+    "ii": "02", "2": "02", "02": "02",
+    "iii": "03", "3": "03", "03": "03",
+    "iv": "04", "4": "04", "04": "04",
+    "v": "05", "5": "05", "05": "05",
+}
+
 
 def find_item_image_url(query: str) -> Optional[str]:
-    q = query.strip().lower()
+    q = re.sub(r"[^a-z0-9]+", " ", query.strip().lower()).strip()
     if not q or not ITEM_IMAGE_CACHE:
         return None
     if q in ITEM_IMAGE_CACHE:
         return ITEM_IMAGE_CACHE[q]
+
+    q_tokens = q.split()
+    q_tier: Optional[str] = None
+    q_words: list[str] = []
+    for tok in q_tokens:
+        if tok in _TIER_TOKEN_MAP and q_tier is None:
+            q_tier = _TIER_TOKEN_MAP[tok]
+        elif len(tok) >= 2:
+            q_words.append(tok)
+
+    if not q_words and not q_tier:
+        return None
+
+    best_url: Optional[str] = None
+    best_score = 0.0
+
     for name, url in ITEM_IMAGE_CACHE.items():
-        if q in name:
-            return url
-    for word in q.split():
-        if len(word) >= 3:
-            for name, url in ITEM_IMAGE_CACHE.items():
-                if word in name:
-                    return url
-    return None
+        n_tokens = re.sub(r"[^a-z0-9]+", " ", name.lower()).split()
+        n_tier: Optional[str] = None
+        for nt in n_tokens:
+            if nt in _TIER_TOKEN_MAP:
+                n_tier = _TIER_TOKEN_MAP[nt]
+
+        # Chấm điểm khớp từng từ (có hỗ trợ gõ nhầm nhẹ như 'sliencer' ~ 'silencer')
+        word_score = 0.0
+        for qw in q_words:
+            if qw in n_tokens:
+                word_score += 2.0
+            elif any(qw in nt for nt in n_tokens):
+                word_score += 1.5
+            else:
+                best_ratio = max((difflib.SequenceMatcher(None, qw, nt).ratio() for nt in n_tokens), default=0.0)
+                if best_ratio >= 0.78:
+                    word_score += best_ratio * 1.6
+
+        if q_words and word_score < 1.2:
+            continue
+
+        score = word_score
+        # Ưu tiên đúng bậc (I/II/III/IV/V <-> 01/02/03/04/05)
+        if q_tier:
+            if n_tier == q_tier:
+                score += 3.0
+            elif n_tier is not None:
+                score -= 1.5
+        # Phạt nhẹ nếu query không có 'shotgun' nhưng tên asset có 'shotgun'
+        if "shotgun" not in q_words and "shotgun" in n_tokens:
+            score -= 0.8
+        # Ưu tiên tên ngắn gọn, khớp sát hơn khi điểm bằng nhau
+        score -= len(n_tokens) * 0.01
+
+        if score > best_score:
+            best_score = score
+            best_url = url
+
+    return best_url
 
 
 class G2GBot(commands.Bot):
@@ -430,6 +537,68 @@ class G2GBot(commands.Bot):
                 f"[Emoji] Sẵn sàng {len(self.weapon_emojis)} icon: "
                 + ", ".join(sorted(self.weapon_emojis))
             )
+
+    async def ensure_item_emoji(self, item_name: str) -> str:
+        """Tự động tải ảnh từ ArcRaidersAssets (GitHub) và upload thành Application Emoji nếu chưa có."""
+        lowered = item_name.strip().lower()
+        if not lowered:
+            return ""
+        # 1) Đã có sẵn icon local / đã cache
+        for name, emoji_str in self.weapon_emojis.items():
+            if name in lowered:
+                return f"{emoji_str} "
+
+        # 2) Tìm URL từ ArcRaidersAssets
+        img_url = find_item_image_url(item_name)
+        if not img_url:
+            return ""
+
+        # Lấy tên gốc từ ITEM_IMAGE_CACHE khớp với URL để đặt tên emoji chuẩn
+        matched_key = next((k for k, v in ITEM_IMAGE_CACHE.items() if v == img_url), lowered)
+        emoji_name = re.sub(r"[^a-z0-9_]+", "_", matched_key.lower()).strip("_")[:32]
+        if len(emoji_name) < 2:
+            return ""
+
+        if emoji_name in self.weapon_emojis:
+            return f"{self.weapon_emojis[emoji_name]} "
+
+        # Kiểm tra xem Discord đã có emoji này từ lần chạy trước chưa
+        try:
+            existing = await self.fetch_application_emojis()
+            for e in existing:
+                if e.name.lower() == emoji_name:
+                    self.weapon_emojis[emoji_name] = str(e)
+                    return f"{e} "
+        except Exception:
+            pass
+
+        # 3) Tải ảnh & thu nhỏ về PNG <=128x128 để upload làm Application Emoji
+        session = self.http_session
+        owns = session is None
+        if owns:
+            session = aiohttp.ClientSession()
+        try:
+            async with session.get(img_url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                if resp.status != 200:
+                    return ""
+                raw_bytes = await resp.read()
+            img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+            img.thumbnail((128, 128), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            png_bytes = buf.getvalue()
+            if len(png_bytes) > 250 * 1024:
+                return ""
+            emoji = await self.create_application_emoji(name=emoji_name, image=png_bytes)
+            self.weapon_emojis[emoji_name] = str(emoji)
+            print(f"[Emoji] Tự động thêm icon '{emoji_name}' từ ArcRaidersAssets")
+            return f"{emoji} "
+        except Exception as exc:
+            print(f"[Emoji] Không thể tự thêm icon '{emoji_name}': {exc}")
+            return ""
+        finally:
+            if owns and session:
+                await session.close()
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
@@ -1202,6 +1371,8 @@ def is_owner(interaction: discord.Interaction) -> bool:
     nguoi_nhan="Người nhận đơn (1 người: '@Bonchum' | Chia đều: '@Bonchum @marco' | Theo số lượng: '@marco 2 @Bonchum 8')",
     ghi_chu="Tên đơn hoặc ghi chú ngắn (không bắt buộc)",
     vat="% VAT tính trên phí hoa hồng G2G (mặc định 0, ví dụ đơn có VAT 20% thì nhập 20)",
+    mon_stock="Tên món trong kho cần tự trừ khi chốt đơn (tùy chọn, tự gợi ý)",
+    so_luong_tru="Số lượng trừ cho đơn 1 người (bỏ trống sẽ tự trừ theo số lượng trong nguoi_nhan)",
 )
 async def don_chot_command(
     interaction: discord.Interaction,
@@ -1209,6 +1380,8 @@ async def don_chot_command(
     nguoi_nhan: str,
     ghi_chu: str = "Đơn G2G",
     vat: float = 0.0,
+    mon_stock: Optional[str] = None,
+    so_luong_tru: Optional[int] = None,
 ) -> None:
     if not is_owner(interaction):
         await interaction.response.send_message("Chỉ chủ tài khoản G2G / Admin mới có quyền chốt đơn.", ephemeral=True)
@@ -1285,7 +1458,45 @@ async def don_chot_command(
     )
     save_history(history[-100:])
 
+    stock_lines: list[str] = []
+    if mon_stock and mon_stock.strip():
+        stock = load_stock()
+        guild_stock: dict = stock.get(g_key, {})
+        item_key = resolve_stock_item_key(guild_stock, mon_stock)
+        if item_key in guild_stock:
+            holders = guild_stock[item_key]
+            changed = False
+            for seller, qty in shares:
+                uid = extract_discord_user_id(seller)
+                if not uid:
+                    stock_lines.append(f"⚠️ Không xác định được ID từ `{seller}` để trừ stock.")
+                    continue
+                deduct = so_luong_tru if (so_luong_tru is not None and so_luong_tru > 0 and len(shares) == 1) else max(1, int(round(qty)))
+                old_qty = int(holders.get(uid, 0))
+                if old_qty <= 0:
+                    stock_lines.append(f"⚠️ <@{uid}> không có **{item_key}** trong kho để trừ.")
+                    continue
+                new_qty = max(0, old_qty - deduct)
+                if new_qty == 0:
+                    holders.pop(uid, None)
+                else:
+                    holders[uid] = new_qty
+                actual = old_qty - new_qty
+                changed = True
+                stock_lines.append(f"• <@{uid}>: `-{actual}` (còn **`{new_qty}`**)")
+            if changed:
+                item_total = sum(int(v) for v in holders.values() if int(v) > 0)
+                if item_total == 0:
+                    guild_stock.pop(item_key, None)
+                save_stock(stock)
+                await refresh_stock_board(g_key)
+                icon = get_weapon_emoji(interaction.guild, item_key)
+                stock_lines.insert(0, f"{icon}**{item_key}** (tổng còn: **`{item_total}`**)")
+        else:
+            stock_lines.append(f"⚠️ Không tìm thấy món **{item_key}** trong kho.")
+
     vat_line = f" **VAT ({vat:g}% phí G2G):** `-{vat_fee:.2f}$`\n" if vat > 0 else ""
+    stock_section = ("\n\n**📦 Trừ Stock:**\n" + "\n".join(stock_lines)) if stock_lines else ""
     embed = discord.Embed(
         title=f"✅ Đã Chốt Đơn: {ghi_chu}",
         description=(
@@ -1293,12 +1504,12 @@ async def don_chot_command(
             f" **Phí G2G (9.99%):** `-{g2g_fee:.2f}$`\n"
             f"{vat_line}"
             f" **Thực nhận sau phí:** **`{net_g2g:.2f}$`**\n\n"
-            f"**Người hoàn thành:**\n" + "\n".join(detail_lines)
+            f"**Người hoàn thành:**\n" + "\n".join(detail_lines) + stock_section
         ),
         color=discord.Color.green(),
         timestamp=discord.utils.utcnow(),
     )
-    embed.set_footer(text="Đã tự động cộng vào /bxh và lưu /lich_su")
+    embed.set_footer(text="Đã tự động cộng vào /bxh, lưu /lich_su" + (" và trừ stock" if stock_lines else ""))
     await interaction.response.send_message(embed=embed)
 
 
@@ -2759,6 +2970,9 @@ async def refresh_stock_board(g_key: str) -> None:
         except Exception:
             return
     guild = getattr(channel, "guild", None)
+    for item_name in load_stock().get(g_key, {}).keys():
+        if not get_weapon_emoji(guild, item_name):
+            await bot.ensure_item_emoji(item_name)
     embed = build_stock_embed(g_key, guild=guild)
     bg_path = get_stock_bg_path()
     try:
@@ -2785,6 +2999,9 @@ async def stock_item_autocomplete(
         if len(choices) >= 25:
             break
     return choices
+
+
+don_chot_command.autocomplete("mon_stock")(stock_item_autocomplete)
 
 
 @bot.tree.command(name="stock_them", description="Thêm hàng vào kho của bạn (tên món tự nhập tự do)")
@@ -2830,6 +3047,7 @@ async def stock_them_command(
     new_qty = int(holders.get(uid, 0)) + so_luong
     holders[uid] = new_qty
     save_stock(stock)
+    await bot.ensure_item_emoji(item_key)
 
     meta_notes: list[str] = []
     if gia is not None or mo_ta is not None:
@@ -3043,6 +3261,10 @@ async def stock_xem_command(
     mon: Optional[str] = None,
 ) -> None:
     g_key = str(interaction.guild_id or "dm")
+    await interaction.response.defer()
+    for item_name in load_stock().get(g_key, {}).keys():
+        if not get_weapon_emoji(interaction.guild, item_name):
+            await bot.ensure_item_emoji(item_name)
     embed = build_stock_embed(
         g_key,
         filter_user_id=str(nguoi_dung.id) if nguoi_dung else None,
@@ -3051,9 +3273,9 @@ async def stock_xem_command(
     )
     bg_path = get_stock_bg_path()
     if bg_path is not None:
-        await interaction.response.send_message(embed=embed, file=discord.File(bg_path, filename=bg_path.name))
+        await interaction.followup.send(embed=embed, file=discord.File(bg_path, filename=bg_path.name))
     else:
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
 
 
 @bot.tree.command(name="stock_start", description="Ghim bảng Kho Hàng Hiện Có tự động cập nhật tại kênh này")
@@ -3063,6 +3285,9 @@ async def stock_start_command(interaction: discord.Interaction) -> None:
         return
     await interaction.response.defer(ephemeral=True)
     g_key = str(interaction.guild_id or "dm")
+    for item_name in load_stock().get(g_key, {}).keys():
+        if not get_weapon_emoji(interaction.guild, item_name):
+            await bot.ensure_item_emoji(item_name)
     embed = build_stock_embed(g_key, guild=interaction.guild)
     bg_path = get_stock_bg_path()
     if bg_path is not None:
