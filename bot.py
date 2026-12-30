@@ -1,5 +1,6 @@
 import asyncio
 import ast
+import base64
 import io
 import json
 import operator
@@ -7,6 +8,7 @@ import os
 import re
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import quote
 
 import aiohttp
 import discord
@@ -27,6 +29,7 @@ BXH_BOARD_FILE = Path("bxh_board.json")
 HISTORY_FILE = Path("order_history.json")
 PENDING_FILE = Path("pending_payout.json")
 CASHOUT_HISTORY_FILE = Path("cashout_history.json")
+BANK_PROFILES_FILE = Path("bank_profiles.json")
 PAYPAL_USD_TO_VND_RATE = 25268.597  # Tỷ giá quy đổi PayPal (1 USD = 25,268.597 VND)
 PAYPAL_BANK_FEE_VND = 60000         # Phí rút cố định từ PayPal về ngân hàng VN
 DEFAULT_WATCHLIST = [
@@ -2038,6 +2041,569 @@ async def trade_lai_command(
         await interaction.response.send_message(embed=embed, file=file)
     else:
         await interaction.response.send_message(embed=embed)
+
+
+def load_bank_profiles() -> dict:
+    if BANK_PROFILES_FILE.exists():
+        try:
+            return json.loads(BANK_PROFILES_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_bank_profiles(profiles: dict) -> None:
+    BANK_PROFILES_FILE.write_text(
+        json.dumps(profiles, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def round_down_1000(amount_vnd: int) -> int:
+    return (max(0, int(amount_vnd)) // 1000) * 1000
+
+
+def extract_discord_user_id(mention: str) -> Optional[str]:
+    m = re.match(r"^<@!?(\d+)>$", mention.strip())
+    return m.group(1) if m else None
+
+
+BANK_CODE_ALIASES: dict[str, str] = {
+    "VIETINBANK": "ICB",
+    "VIETIN": "ICB",
+    "CTG": "ICB",
+    "VIETCOMBANK": "VCB",
+    "TECHCOMBANK": "TCB",
+    "MBBANK": "MB",
+    "MBB": "MB",
+    "AGRIBANK": "VBA",
+    "AGRI": "VBA",
+    "VPBANK": "VPB",
+    "TPBANK": "TPB",
+    "SACOMBANK": "STB",
+    "HDBANK": "HDB",
+    "EXIMBANK": "EIB",
+    "SEABANK": "SEAB",
+    "LPBANK": "LPB",
+    "LIENVIETPOSTBANK": "LPB",
+    "LIENVIET": "LPB",
+    "NAMABANK": "NAB",
+    "BACABANK": "BAB",
+    "PVCOMBANK": "PVCB",
+    "KIENLONGBANK": "KLB",
+    "ABBANK": "ABB",
+    "BANVIET": "VCCB",
+    "SHINHAN": "SHBVN",
+    "SHINHANBANK": "SHBVN",
+    "WOORIBANK": "WVN",
+    "TIMO": "TIMO",
+}
+
+
+def normalize_bank_code(bank: str) -> str:
+    raw = re.sub(r"[\s_\-]+", "", bank.strip().upper())
+    return BANK_CODE_ALIASES.get(raw, raw)
+
+
+def build_vietqr_url(
+    bank: str,
+    account: str,
+    account_name: str = "",
+    amount_vnd: int = 0,
+    add_info: str = "",
+) -> str:
+    bank_code = quote(normalize_bank_code(bank))
+    acc_no = quote(re.sub(r"\s+", "", account.strip()))
+    url = f"https://img.vietqr.io/image/{bank_code}-{acc_no}-compact2.png"
+    params = []
+    if amount_vnd > 0:
+        params.append(f"amount={int(amount_vnd)}")
+    if add_info.strip():
+        params.append(f"addInfo={quote(add_info.strip())}")
+    if account_name.strip():
+        params.append(f"accountName={quote(account_name.strip().upper())}")
+    if params:
+        url += "?" + "&".join(params)
+    return url
+
+
+_VIETQR_BANKS_CACHE: dict[str, int] = {}
+
+
+async def resolve_vietqr_acq_id(bank: str) -> Optional[int]:
+    """Tra mã BIN (acqId) từ danh sách chính thức api.vietqr.io/v2/banks."""
+    if not _VIETQR_BANKS_CACHE:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get("https://api.vietqr.io/v2/banks") as resp:
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        for b in payload.get("data", []) or []:
+                            bin_str = str(b.get("bin") or "").strip()
+                            if not bin_str.isdigit():
+                                continue
+                            acq_id = int(bin_str)
+                            for key in (b.get("code"), b.get("shortName"), b.get("short_name"), bin_str):
+                                if key:
+                                    norm = re.sub(r"[\s_\-]+", "", str(key).strip().upper())
+                                    _VIETQR_BANKS_CACHE[norm] = acq_id
+        except Exception as exc:
+            print(f"[VietQR] Không lấy được danh sách ngân hàng: {exc}")
+
+    norm_input = normalize_bank_code(bank)
+    raw_input = re.sub(r"[\s_\-]+", "", bank.strip().upper())
+    return _VIETQR_BANKS_CACHE.get(norm_input) or _VIETQR_BANKS_CACHE.get(raw_input)
+
+
+async def generate_vietqr_png_file(
+    bank: str,
+    account: str,
+    account_name: str = "",
+    amount_vnd: int = 0,
+    add_info: str = "",
+    filename: str = "vietqr.png",
+) -> Optional[discord.File]:
+    """Gọi POST api.vietqr.io/v2/generate để lấy ảnh PNG thật (Discord không hiển thị được SVG)."""
+    acq_id = await resolve_vietqr_acq_id(bank)
+    if not acq_id:
+        print(f"[VietQR] Không tìm thấy mã BIN cho ngân hàng: {bank}")
+        return None
+
+    body: dict[str, object] = {
+        "accountNo": re.sub(r"\s+", "", account.strip()),
+        "accountName": account_name.strip().upper() or "NGUOI NHAN",
+        "acqId": acq_id,
+        "template": "compact2",
+    }
+    if amount_vnd > 0:
+        body["amount"] = int(amount_vnd)
+    if add_info.strip():
+        body["addInfo"] = add_info.strip()
+
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (compatible; G2GBot/1.0)"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.post("https://api.vietqr.io/v2/generate", json=body, headers=headers) as resp:
+                data = await resp.json()
+                data_url = (data.get("data") or {}).get("qrDataURL") or ""
+                if data.get("code") == "00" and data_url.startswith("data:image/png;base64,"):
+                    b64 = data_url.split(",", 1)[1]
+                    png_bytes = base64.b64decode(b64)
+                    return discord.File(io.BytesIO(png_bytes), filename=filename)
+                print(f"[VietQR] API trả lỗi: code={data.get('code')} desc={data.get('desc')}")
+    except Exception as exc:
+        print(f"[VietQR] Lỗi tạo PNG: {exc}")
+    return None
+
+
+async def fetch_qr_file(qr_url: str, filename: str = "vietqr.png") -> Optional[discord.File]:
+    if not qr_url:
+        return None
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; G2GBot/1.0)"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(qr_url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    if data:
+                        return discord.File(io.BytesIO(data), filename=filename)
+    except Exception:
+        pass
+    return None
+
+
+def get_payout_vnd_breakdown(g_key: str) -> tuple[str, list[dict]]:
+    """Trả về (nguồn dữ liệu, danh sách tiền VND từng staff).
+    Ưu tiên pending_payout.json; nếu trống thì lấy lần cashout gần nhất."""
+    source_label = ""
+    item = load_pending().get(g_key)
+    if item and float(item.get("gross", 0)) > 0:
+        source_label = "Tiền Đang Đợi Chuyển Về"
+    else:
+        ch_list = [c for c in load_cashout_history() if c.get("guild_id") == g_key]
+        if ch_list:
+            item = ch_list[-1]
+            ts = item.get("timestamp", "")
+            source_label = f"Lần cashout gần nhất ({ts})" if ts else "Lần cashout gần nhất"
+        else:
+            return "", []
+
+    p_gross = float(item.get("gross", 0))
+    p_net = float(item.get("net", 0))
+    sellers: dict = item.get("sellers", {})
+    active_sellers = {k: v for k, v in sellers.items() if float(v) > 0}
+    if not active_sellers or p_gross <= 0:
+        return source_label, []
+
+    num_sellers = len(active_sellers)
+    bank_fee_each = round(PAYPAL_BANK_FEE_VND / num_sellers) if num_sellers > 0 else 0
+    rows: list[dict] = []
+    for seller, s_val in sorted(active_sellers.items(), key=lambda x: x[1], reverse=True):
+        s_gross = float(s_val)
+        s_net = round(p_net * (s_gross / p_gross), 2)
+        s_paypal_vnd = round(s_net * PAYPAL_USD_TO_VND_RATE)
+        exact_vnd = max(0, s_paypal_vnd - bank_fee_each)
+        pay_vnd = round_down_1000(exact_vnd)
+        rows.append(
+            {
+                "seller": seller,
+                "user_id": extract_discord_user_id(seller),
+                "gross_usd": s_gross,
+                "exact_vnd": exact_vnd,
+                "pay_vnd": pay_vnd,
+            }
+        )
+    return source_label, rows
+
+
+def build_bank_qr_embed(
+    title: str,
+    seller_display: str,
+    profile: Optional[dict],
+    pay_vnd: int = 0,
+    exact_vnd: Optional[int] = None,
+    gross_usd: Optional[float] = None,
+    add_info: str = "",
+    status_text: str = "",
+    footer_text: str = "",
+) -> tuple[discord.Embed, Optional[str]]:
+    lines: list[str] = []
+    if status_text:
+        lines.append(status_text)
+    lines.append(f"👤 **Người nhận:** {seller_display}")
+    if pay_vnd > 0:
+        lines.append(f" **Số tiền chuyển:** **`{pay_vnd:,}đ`**")
+    if add_info:
+        lines.append(f" **Nội dung CK:** `{add_info}`")
+
+    qr_url: Optional[str] = None
+    if profile:
+        bank = (profile.get("bank") or "").strip()
+        account = (profile.get("account") or "").strip()
+        account_name = (profile.get("account_name") or "").strip()
+        custom_qr = (profile.get("qr_url") or "").strip()
+        if bank and account:
+            bank_code = normalize_bank_code(bank)
+            bank_label = f"{bank.upper()} ({bank_code})" if bank_code != bank.upper() else bank_code
+            lines.append(f" **Ngân hàng:** `{bank_label}`")
+            lines.append(f" **STK:** `{account}`")
+            if account_name:
+                lines.append(f" **Chủ TK:** `{account_name.upper()}`")
+            qr_url = build_vietqr_url(bank_code, account, account_name, pay_vnd, add_info)
+        elif custom_qr:
+            lines.append(" **QR:** Sử dụng ảnh QR đã lưu")
+            qr_url = custom_qr
+    else:
+        lines.append(" *Người này chưa lưu thông tin ngân hàng. Dùng `/bank_set` để thêm.*")
+
+    embed = discord.Embed(
+        title=title,
+        description="\n".join(lines),
+        color=discord.Color.green() if status_text.startswith("✅") else discord.Color.teal(),
+    )
+    if qr_url:
+        embed.set_image(url=qr_url)
+    if footer_text:
+        embed.set_footer(text=footer_text)
+    return embed, qr_url
+
+
+async def prepare_bank_qr_message(
+    title: str,
+    seller_display: str,
+    profile: Optional[dict],
+    pay_vnd: int = 0,
+    exact_vnd: Optional[int] = None,
+    gross_usd: Optional[float] = None,
+    add_info: str = "",
+    status_text: str = "",
+    footer_text: str = "",
+) -> tuple[discord.Embed, Optional[discord.File]]:
+    embed, qr_url = build_bank_qr_embed(
+        title=title,
+        seller_display=seller_display,
+        profile=profile,
+        pay_vnd=pay_vnd,
+        exact_vnd=exact_vnd,
+        gross_usd=gross_usd,
+        add_info=add_info,
+        status_text=status_text,
+        footer_text=footer_text,
+    )
+    qr_file: Optional[discord.File] = None
+    if profile:
+        bank = (profile.get("bank") or "").strip()
+        account = (profile.get("account") or "").strip()
+        account_name = (profile.get("account_name") or "").strip()
+        custom_qr = (profile.get("qr_url") or "").strip()
+        if bank and account:
+            qr_file = await generate_vietqr_png_file(
+                bank=bank,
+                account=account,
+                account_name=account_name,
+                amount_vnd=pay_vnd,
+                add_info=add_info,
+            )
+        elif custom_qr:
+            qr_file = await fetch_qr_file(custom_qr)
+
+    if qr_file is not None:
+        embed.set_image(url="attachment://vietqr.png")
+    elif qr_url and profile and profile.get("bank") and profile.get("account"):
+        embed.set_image(url=None)
+        embed.add_field(
+            name="⚠️ Lưu ý",
+            value="Không tạo được ảnh QR lúc này. Kiểm tra lại mã ngân hàng / STK hoặc log console bot.",
+            inline=False,
+        )
+    return embed, qr_file
+
+
+class PayoutView(discord.ui.View):
+    def __init__(self, rows: list[dict], source_label: str, add_info: str, owner_id: int) -> None:
+        super().__init__(timeout=900)
+        self.rows = rows
+        self.source_label = source_label
+        self.add_info = add_info
+        self.owner_id = owner_id
+        self.index = 0
+        self.paid: set[int] = set()
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.prev_btn.disabled = self.index <= 0
+        self.next_btn.disabled = self.index >= len(self.rows) - 1
+        if self.index in self.paid:
+            self.mark_btn.label = "Đã chuyển ✅ (bỏ đánh dấu)"
+            self.mark_btn.style = discord.ButtonStyle.secondary
+        else:
+            self.mark_btn.label = "Đánh dấu đã chuyển ✅"
+            self.mark_btn.style = discord.ButtonStyle.success
+
+    async def current_payload(self) -> tuple[discord.Embed, Optional[discord.File]]:
+        row = self.rows[self.index]
+        profiles = load_bank_profiles()
+        uid = row.get("user_id")
+        profile = profiles.get(uid) if uid else None
+        is_paid = self.index in self.paid
+        status_text = "✅ **Trạng thái:** Đã chuyển khoản" if is_paid else "⏳ **Trạng thái:** Chưa chuyển"
+        done_count = len(self.paid)
+        total_count = len(self.rows)
+        footer = f"{self.source_label} • Người {self.index + 1}/{total_count} • Đã trả: {done_count}/{total_count}"
+        return await prepare_bank_qr_message(
+            title=f" Trả Tiền ({self.index + 1}/{total_count})",
+            seller_display=row["seller"],
+            profile=profile,
+            pay_vnd=row["pay_vnd"],
+            exact_vnd=row["exact_vnd"],
+            gross_usd=row["gross_usd"],
+            add_info=self.add_info,
+            status_text=status_text,
+            footer_text=footer,
+        )
+
+    @discord.ui.button(label="◀ Trước", style=discord.ButtonStyle.primary)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Chỉ người gọi lệnh mới bấm được.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        if self.index > 0:
+            self.index -= 1
+        self._sync_buttons()
+        embed, qr_file = await self.current_payload()
+        attachments = [qr_file] if qr_file is not None else []
+        await interaction.edit_original_response(embed=embed, attachments=attachments, view=self)
+
+    @discord.ui.button(label="Đánh dấu đã chuyển ✅", style=discord.ButtonStyle.success)
+    async def mark_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Chỉ người gọi lệnh mới bấm được.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        if self.index in self.paid:
+            self.paid.remove(self.index)
+        else:
+            self.paid.add(self.index)
+        self._sync_buttons()
+        embed, qr_file = await self.current_payload()
+        attachments = [qr_file] if qr_file is not None else []
+        await interaction.edit_original_response(embed=embed, attachments=attachments, view=self)
+
+    @discord.ui.button(label="Tiếp ▶", style=discord.ButtonStyle.primary)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Chỉ người gọi lệnh mới bấm được.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        if self.index < len(self.rows) - 1:
+            self.index += 1
+        self._sync_buttons()
+        embed, qr_file = await self.current_payload()
+        attachments = [qr_file] if qr_file is not None else []
+        await interaction.edit_original_response(embed=embed, attachments=attachments, view=self)
+
+
+@bot.tree.command(name="bank_set", description="Lưu thông tin ngân hàng / mã QR để nhận tiền (tự tạo VietQR)")
+@app_commands.describe(
+    ngan_hang="Mã/tên ngân hàng (vd: MB, VCB, TCB, ACB, BIDV, TPB, VPB, ICB, VBA, MOMO...)",
+    so_tai_khoan="Số tài khoản ngân hàng",
+    ten_chu_tk="Tên chủ tài khoản không dấu (vd: NGUYEN VAN A)",
+    qr_anh="Ảnh QR dự phòng (tùy chọn, dùng nếu không nhập ngân hàng/STK)",
+    nguoi_dung="Người cần lưu hộ (chỉ Owner/Admin dùng được)",
+)
+async def bank_set_command(
+    interaction: discord.Interaction,
+    ngan_hang: str = "",
+    so_tai_khoan: str = "",
+    ten_chu_tk: str = "",
+    qr_anh: Optional[discord.Attachment] = None,
+    nguoi_dung: Optional[discord.Member] = None,
+) -> None:
+    target = nguoi_dung or interaction.user
+    if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền lưu thông tin ngân hàng hộ người khác.", ephemeral=True)
+        return
+
+    bank_clean = ngan_hang.strip().upper()
+    acc_clean = re.sub(r"\s+", "", so_tai_khoan.strip())
+    name_clean = ten_chu_tk.strip().upper()
+    qr_url = qr_anh.url if qr_anh else ""
+
+    if not ((bank_clean and acc_clean) or qr_url):
+        await interaction.response.send_message(
+            "Vui lòng nhập **`ngan_hang` + `so_tai_khoan`** (để tự tạo VietQR) hoặc đính kèm **`qr_anh`**.",
+            ephemeral=True,
+        )
+        return
+
+    profiles = load_bank_profiles()
+    profiles[str(target.id)] = {
+        "bank": bank_clean,
+        "account": acc_clean,
+        "account_name": name_clean,
+        "qr_url": qr_url,
+        "display_name": target.display_name,
+    }
+    save_bank_profiles(profiles)
+
+    await interaction.response.defer(ephemeral=True)
+    embed, qr_file = await prepare_bank_qr_message(
+        title="✅ Đã Lưu Thông Tin Ngân Hàng",
+        seller_display=target.mention,
+        profile=profiles[str(target.id)],
+        footer_text="Chỉ mình bạn thấy tin nhắn này • Dùng /bank_qr để xem lại",
+    )
+    if qr_file is not None:
+        await interaction.followup.send(embed=embed, file=qr_file, ephemeral=True)
+    else:
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="bank_qr", description="Xem thông tin ngân hàng và mã VietQR của bạn hoặc một staff")
+@app_commands.describe(
+    nguoi_dung="Người cần xem mã QR (bỏ trống để xem của bạn)",
+    so_tien_vnd="Số tiền VND muốn điền sẵn (tự làm tròn xuống hàng nghìn)",
+    noi_dung="Nội dung chuyển khoản (không bắt buộc)",
+)
+async def bank_qr_command(
+    interaction: discord.Interaction,
+    nguoi_dung: Optional[discord.Member] = None,
+    so_tien_vnd: int = 0,
+    noi_dung: str = "Tra tien G2G",
+) -> None:
+    target = nguoi_dung or interaction.user
+    if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền xem thông tin ngân hàng của người khác.", ephemeral=True)
+        return
+
+    profiles = load_bank_profiles()
+    profile = profiles.get(str(target.id))
+    if not profile:
+        await interaction.response.send_message(
+            f"{target.mention} chưa lưu thông tin ngân hàng. Dùng `/bank_set` để thêm.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    pay_vnd = round_down_1000(so_tien_vnd) if so_tien_vnd > 0 else 0
+    embed, qr_file = await prepare_bank_qr_message(
+        title="🏦 Mã VietQR Chuyển Khoản",
+        seller_display=target.mention,
+        profile=profile,
+        pay_vnd=pay_vnd,
+        exact_vnd=so_tien_vnd if so_tien_vnd > 0 else None,
+        add_info=noi_dung if pay_vnd > 0 else "",
+        footer_text="Chỉ mình bạn thấy tin nhắn này",
+    )
+    if qr_file is not None:
+        await interaction.followup.send(embed=embed, file=qr_file, ephemeral=True)
+    else:
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="bank_xoa", description="Xóa thông tin ngân hàng đã lưu")
+@app_commands.describe(nguoi_dung="Người cần xóa hộ (chỉ Owner dùng được)")
+async def bank_xoa_command(
+    interaction: discord.Interaction,
+    nguoi_dung: Optional[discord.Member] = None,
+) -> None:
+    target = nguoi_dung or interaction.user
+    if nguoi_dung and nguoi_dung.id != interaction.user.id and not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền xóa hộ người khác.", ephemeral=True)
+        return
+
+    profiles = load_bank_profiles()
+    if str(target.id) not in profiles:
+        await interaction.response.send_message(f"{target.mention} chưa có thông tin ngân hàng để xóa.", ephemeral=True)
+        return
+
+    del profiles[str(target.id)]
+    save_bank_profiles(profiles)
+    await interaction.response.send_message(f"Đã xóa thông tin ngân hàng của {target.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="tra_tien", description="Hiện mã VietQR từng staff từ bảng Tiền Đang Đợi Chuyển Về (làm tròn xuống 1,000đ)")
+@app_commands.describe(
+    nguoi_nhan="Chỉ hiện 1 staff cụ thể (bỏ trống để duyệt lần lượt tất cả)",
+    noi_dung="Nội dung chuyển khoản (mặc định: Tra tien G2G)",
+)
+async def tra_tien_command(
+    interaction: discord.Interaction,
+    nguoi_nhan: Optional[discord.Member] = None,
+    noi_dung: str = "Tra tien G2G",
+) -> None:
+    if not is_owner(interaction):
+        await interaction.response.send_message("Chỉ Owner mới có quyền dùng lệnh `/tra_tien`.", ephemeral=True)
+        return
+
+    g_key = str(interaction.guild_id or "dm")
+    source_label, rows = get_payout_vnd_breakdown(g_key)
+    if not rows:
+        await interaction.response.send_message(
+            "Chưa có dữ liệu tiền về trong **Tiền Đang Đợi Chuyển Về** hoặc lịch sử cashout.",
+            ephemeral=True,
+        )
+        return
+
+    if nguoi_nhan is not None:
+        target_id = str(nguoi_nhan.id)
+        rows = [r for r in rows if r.get("user_id") == target_id]
+        if not rows:
+            await interaction.response.send_message(
+                f"Không tìm thấy {nguoi_nhan.mention} trong `{source_label}`.",
+                ephemeral=True,
+            )
+            return
+
+    await interaction.response.defer(ephemeral=True)
+    view = PayoutView(rows=rows, source_label=source_label, add_info=noi_dung, owner_id=interaction.user.id)
+    embed, qr_file = await view.current_payload()
+    if qr_file is not None:
+        await interaction.followup.send(embed=embed, file=qr_file, view=view, ephemeral=True)
+    else:
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 
 def main() -> None:
