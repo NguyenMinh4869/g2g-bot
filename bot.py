@@ -2862,7 +2862,12 @@ def format_stock_price(price_info: Optional[dict], qty: int = 1) -> str:
     total = price * qty
     if currency == "VND":
         return f"{round(total):,}đ"
-    return f"{total:,.2f}$"
+    formatted = f"{total:,.6f}".rstrip("0")
+    if formatted.endswith("."):
+        formatted += "00"
+    elif len(formatted.split(".")[1]) < 2:
+        formatted += "0"
+    return f"{formatted}$"
 
 
 def get_stock_bg_path() -> Optional[Path]:
